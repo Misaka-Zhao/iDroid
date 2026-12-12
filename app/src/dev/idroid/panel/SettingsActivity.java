@@ -192,6 +192,11 @@ public final class SettingsActivity extends Activity {
                     getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
                     v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
         }
+        String customSerial = Kernel.serial(this);
+        String serialDetail = customSerial != null
+                ? customSerial
+                : getString(R.string.settings_serial_default, Kernel.defaultSerial(this));
+        row(g, getString(R.string.settings_serial), serialDetail, v -> editSerial());
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
@@ -241,6 +246,100 @@ public final class SettingsActivity extends Activity {
                     render();
                 })
                 .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    /** Edits the serial number reported to the guest OS (Settings > General > About). */
+    private void editSerial() {
+        String system = Device.current(this).system;
+        String defaultSerial = Kernel.defaultSerial(this);
+        String current = Kernel.serial(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(12), dp(20), dp(4));
+        label(content, getString(R.string.settings_serial_detail, system, defaultSerial), 14, GREY);
+        android.widget.EditText edit = new android.widget.EditText(this);
+        edit.setSingleLine(true);
+        edit.setTypeface(Typeface.MONOSPACE);
+        edit.setTextColor(WHITE);
+        edit.setHintTextColor(GREY);
+        edit.setHint(defaultSerial);
+        edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        edit.setFilters(new android.text.InputFilter[] {
+                new android.text.InputFilter.LengthFilter(Kernel.MAX_SERIAL_LENGTH)
+        });
+        if (current != null) {
+            edit.setText(current);
+            edit.setSelection(current.length());
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        content.addView(edit, lp);
+
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.settings_serial)
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton(R.string.settings_serial_random, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                String generated = Kernel.randomSerial();
+                edit.setError(null);
+                edit.setText(generated);
+                edit.setSelection(generated.length());
+            });
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String raw = edit.getText().toString().trim();
+                if (!raw.isEmpty() && !Kernel.isValidSerial(raw)) {
+                    edit.setError(getString(R.string.settings_serial_invalid));
+                    return;
+                }
+                String before = Kernel.effectiveSerial(this);
+                try {
+                    Kernel.setSerial(this, raw);
+                } catch (IOException | IllegalArgumentException e) {
+                    android.widget.Toast.makeText(this,
+                            getString(R.string.settings_serial_failed, String.valueOf(e.getMessage())),
+                            android.widget.Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String after = Kernel.effectiveSerial(this);
+                dialog.dismiss();
+                render();
+                if (before.equals(after)) return;
+                if (Kernel.hasFirmware(this) && !DownloadService.running()) {
+                    offerSerialRestart(system);
+                } else {
+                    android.widget.Toast.makeText(this, getString(R.string.settings_serial_saved, system),
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+        dialog.show();
+    }
+
+    private void offerSerialRestart(String system) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.settings_serial_restart, system))
+                .setMessage(getString(R.string.settings_serial_restart_detail, system))
+                .setNegativeButton(R.string.update_later, null)
+                .setPositiveButton(R.string.settings_serial_restart_now, (dialog, which) -> {
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        Kernel.restart(app);
+                        runOnUiThread(() -> {
+                            startActivity(new android.content.Intent(app, MainActivity.class)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            finish();
+                        });
+                    }, "restart guest").start();
+                })
                 .show();
     }
 

@@ -154,6 +154,16 @@
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
+    <string name="settings_serial">序列号</string>
+    <string name="settings_serial_default">%1$s（默认）</string>
+    <string name="settings_serial_detail">向 %1$s（设置 › 通用 › 关于本机）报告的序列号。仅支持英文字母和数字；留空则恢复默认（%2$s）。重启 %1$s 后生效。</string>
+    <string name="settings_serial_random">随机生成</string>
+    <string name="settings_serial_invalid">请输入 1–32 位英文字母或数字。</string>
+    <string name="settings_serial_saved">序列号已保存，重启 %1$s 后生效。</string>
+    <string name="settings_serial_failed">保存序列号失败：%1$s</string>
+    <string name="settings_serial_restart">立即重启 %1$s？</string>
+    <string name="settings_serial_restart_detail">新的序列号会在下次启动时生效。重启会关闭当前运行中的 %1$s。</string>
+    <string name="settings_serial_restart_now">立即重启</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>

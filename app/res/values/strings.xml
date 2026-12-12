@@ -156,6 +156,16 @@
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>
+    <string name="settings_serial">Serial number</string>
+    <string name="settings_serial_default">%1$s (default)</string>
+    <string name="settings_serial_detail">Reported to %1$s (Settings › General › About). Letters and digits only; leave blank for the default (%2$s). Takes effect after restarting %1$s.</string>
+    <string name="settings_serial_random">Random</string>
+    <string name="settings_serial_invalid">Use 1–32 ASCII letters or digits.</string>
+    <string name="settings_serial_saved">Serial number saved. Restart %1$s to apply.</string>
+    <string name="settings_serial_failed">Could not save the serial number: %1$s</string>
+    <string name="settings_serial_restart">Restart %1$s now?</string>
+    <string name="settings_serial_restart_detail">The new serial number takes effect on the next boot. Restarting %1$s powers off the running session.</string>
+    <string name="settings_serial_restart_now">Restart</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s · applies on next boot</string>

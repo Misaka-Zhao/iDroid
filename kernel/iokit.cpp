@@ -467,6 +467,8 @@ std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 bool g_loaded = false;
+char g_serial_override[64];
+std::string g_default_serial;
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -799,6 +801,75 @@ void size_disk() {
   }
 }
 
+// Exposes the device-tree root as IOPlatformExpertDevice in both IODeviceTree and IOService
+// planes (matching XNU's platform expert device node) and populates IOPlatformSerialNumber
+// and DeviceTree serial-number on both IOPlatformExpertDevice and AppleARMPE. libMobileGestalt
+// queries IOServiceMatching("IOPlatformExpertDevice") for IOPlatformSerialNumber; without this
+// class on a node in the registry, Settings > General > About shows "Not Available".
+void configure_platform() {
+  int platform = -1;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleARMPE" || conforms(g_nodes[i], "IOPlatformExpert")) {
+      platform = static_cast<int>(i);
+      break;
+    }
+  }
+  if (platform < 0 && g_dt_root < 0) return;
+
+  if (g_default_serial.empty()) {
+    if (g_dt_root >= 0) {
+      if (const Value* v = g_nodes[g_dt_root].props.get("serial-number"); v && !v->s.empty()) {
+        std::string s = v->s;
+        while (!s.empty() && s.back() == 0) s.pop_back();
+        if (!s.empty()) g_default_serial = std::move(s);
+      }
+    }
+    if (g_default_serial.empty() && platform >= 0) {
+      if (const Value* v = g_nodes[platform].props.get("IOPlatformSerialNumber"); v && !v->s.empty())
+        g_default_serial = v->s;
+    }
+    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
+  }
+
+  const std::string serial = g_serial_override[0] ? std::string(g_serial_override) : g_default_serial;
+  Value serial_str;
+  serial_str.t = Value::kString;
+  serial_str.s = serial;
+  Value serial_data;
+  serial_data.t = Value::kData;
+  serial_data.s = serial;
+  serial_data.s.push_back('\0');
+
+  if (platform >= 0) {
+    if (g_nodes[platform].cls == "AppleARMPE") {
+      g_nodes[platform].chain = {"AppleARMPE", "IODTPlatformExpert", "IOPlatformExpert",
+                                 "IOService", "IORegistryEntry", "OSObject"};
+      if (g_dt_root < 0)
+        g_nodes[platform].chain.insert(g_nodes[platform].chain.begin() + 3, "IOPlatformExpertDevice");
+    } else if (g_dt_root < 0 && !conforms(g_nodes[platform], "IOPlatformExpertDevice")) {
+      g_nodes[platform].chain.push_back("IOPlatformExpertDevice");
+    }
+    set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
+    set_prop(g_nodes[platform].props, "serial-number", serial_data);
+  }
+
+  if (g_dt_root >= 0) {
+    Node& dt = g_nodes[g_dt_root];
+    dt.cls = "IOPlatformExpertDevice";
+    dt.chain = {"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
+    set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
+    set_prop(dt.props, "serial-number", serial_data);
+    if (platform >= 0) {
+      for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
+        if (!dt.props.get(k)) {
+          if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
+        }
+      }
+    }
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -831,6 +902,7 @@ void load() {
     }
   }
   sync_display_timing();
+  configure_platform();
   size_disk();
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
@@ -910,6 +982,12 @@ bool conforms(const Node& n, const std::string& cls) {
 }
 
 int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
+
+int registered_plane_bit(const std::string& plane) {
+  if (plane == "IOService") return 1;
+  if (plane == "IODeviceTree") return 2;
+  return 0;
+}
 
 std::vector<int> children_in(int i, int bit) {
   std::vector<int> r;
@@ -2467,8 +2545,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Value* v = nullptr;
       Value snapshot;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = node_properties(c, snapshot).get(nm.c_str());
+      if (options & 2) {
+        for (int c = node; c >= 0 && !v; c = g_nodes[c].parent)
+          v = node_properties(c, snapshot).get(nm.c_str());
+      } else if (options & 1) {
+        v = node_properties(node, snapshot).get(nm.c_str());
+        const int bit = registered_plane_bit(plane);
+        if (!v && bit && (g_nodes[node].planes & bit)) {
+          std::vector<uint8_t> visited(g_nodes.size(), 0);
+          std::deque<int> q;
+          q.push_back(node);
+          visited[static_cast<size_t>(node)] = 1;
+          while (!q.empty() && !v) {
+            int c = q.front();
+            q.pop_front();
+            for (int ch : children_in(c, bit)) {
+              if (visited[static_cast<size_t>(ch)]) continue;
+              visited[static_cast<size_t>(ch)] = 1;
+              v = node_properties(ch, snapshot).get(nm.c_str());
+              if (v) break;
+              q.push_back(ch);
+            }
+          }
+        }
+      } else {
+        v = node_properties(node, snapshot).get(nm.c_str());
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -3026,6 +3128,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   }
   (void)kIOReturnUnsupported;
   (void)kIOReturnNoDevice;
+}
+
+void set_serial(const char* serial) {
+  if (!serial || !serial[0]) {
+    g_serial_override[0] = '\0';
+  } else {
+    snprintf(g_serial_override, sizeof g_serial_override, "%s", serial);
+  }
+  if (g_loaded) configure_platform();
 }
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }
