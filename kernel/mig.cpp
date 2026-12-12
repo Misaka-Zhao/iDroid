@@ -756,6 +756,21 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 128) count = 128;
+      uint32_t reply[1 + 128] = {};
+      int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
+      reply[0] = count;
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
     case gen::MIG_thread_policy_get: {
       // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
       // are not kept (thread_policy_set is a hint here), so every thread is a timeshare

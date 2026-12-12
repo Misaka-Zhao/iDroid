@@ -2,6 +2,8 @@
 
 #include "signals.h"
 
+#include <climits>
+#include <cstdio>
 #include <cstdint>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -12,6 +14,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -245,9 +248,150 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   return 0;
 }
 
+namespace {
+
+bool read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us, char* state) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", host_tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[1024];
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  // comm in (...) may contain spaces or ')': locate the last ')' before field 3 (state).
+  const char* rp = strrchr(buf, ')');
+  if (!rp) return false;
+  char st = 0;
+  unsigned long long ut = 0, kt = 0;
+  if (sscanf(rp + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &st, &ut, &kt) != 3)
+    return false;
+  long hz = sysconf(_SC_CLK_TCK);
+  if (hz <= 0) hz = 100;
+  const uint64_t h = static_cast<uint64_t>(hz);
+  auto ticks_to_us = [h](unsigned long long ticks) -> uint64_t {
+    return (ticks / h) * 1000000ull + ((ticks % h) * 1000000ull) / h;
+  };
+  *user_us = ticks_to_us(ut);
+  *sys_us = ticks_to_us(kt);
+  *state = st;
+  return true;
+}
+
+void read_proc_thread_comm(int32_t host_tid, char out[64]) {
+  memset(out, 0, 64);
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/comm", host_tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t n = read(fd, out, 63);
+  close(fd);
+  if (n <= 0) {
+    out[0] = 0;
+    return;
+  }
+  out[n] = 0;
+  while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+}
+
+}  // namespace
+
+int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
+  if (!out || !count) return 4;
+  ThreadHost* th = (port && g_tls_th &&
+                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
+                       ? g_tls_th
+                       : live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+
+  const bool self = (th == g_tls_th);
+  const int32_t host_tid = th->host_tid;
+  const uint64_t tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
+  const int32_t susp = load(&th->suspend_count);
+
+  if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
+    constexpr uint32_t kWords = 6;
+    if (*count < kWords) return 4;
+    if (!self && thread_gone(host_tid)) return 4;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    memcpy(out, v, sizeof v);
+    *count = kWords;
+    return 0;
+  }
+
+  if (flavor != 3 && flavor != 5) {
+    ILOG(kMissing, "thread_info: flavor %d count %u", flavor, *count);
+    return 4;
+  }
+
+  const uint32_t need = flavor == 3 ? 10u : 28u;
+  if (*count < need) return 4;
+
+  uint64_t user_us = 0, sys_us = 0;
+  char st = 'R';
+  if (self) {
+    struct rusage ru{};
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+      auto tv_to_us = [](const struct timeval& tv) -> uint64_t {
+        if (tv.tv_sec < 0) return 0;
+        uint64_t u = tv.tv_usec > 0 ? static_cast<uint64_t>(tv.tv_usec) : 0;
+        return static_cast<uint64_t>(tv.tv_sec) * 1000000ull + u;
+      };
+      user_us = tv_to_us(ru.ru_utime);
+      sys_us = tv_to_us(ru.ru_stime);
+    } else {
+      struct timespec ts{};
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0) {
+        uint64_t ns = ts.tv_nsec > 0 ? static_cast<uint64_t>(ts.tv_nsec) : 0;
+        user_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ns / 1000ull;
+      }
+    }
+  } else {
+    if (!read_proc_thread_stat(host_tid, &user_us, &sys_us, &st) && thread_gone(host_tid))
+      return 4;
+  }
+
+  int32_t run_state = 1;  // TH_STATE_RUNNING
+  if (susp > 0 || st == 'T' || st == 't') run_state = 2;       // TH_STATE_STOPPED
+  else if (!self && (st == 'S' || st == 'D')) run_state = 3;   // TH_STATE_WAITING
+
+  if (flavor == 3) {  // THREAD_BASIC_INFO (10 words)
+    auto split_tv = [](uint64_t us, int32_t* sec, int32_t* usec) {
+      uint64_t s = us / 1000000ull;
+      *sec = s > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(s);
+      *usec = static_cast<int32_t>(us % 1000000ull);
+    };
+    int32_t info[10] = {};
+    split_tv(user_us, &info[0], &info[1]);
+    split_tv(sys_us, &info[2], &info[3]);
+    info[4] = 0;          // cpu_usage
+    info[5] = 1;          // POLICY_TIMESHARE
+    info[6] = run_state;  // run_state
+    info[7] = 0;          // flags
+    info[8] = susp;       // suspend_count
+    info[9] = 0;          // sleep_time
+    memcpy(out, info, sizeof info);
+    *count = 10;
+    return 0;
+  }
+
+  // THREAD_EXTENDED_INFO (28 words, 112 bytes)
+  uint8_t ext[112] = {};
+  uint64_t times_ns[2] = {user_us * 1000ull, sys_us * 1000ull};
+  int32_t meta[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
+  memcpy(ext, times_ns, 16);
+  memcpy(ext + 16, meta, 32);
+  read_proc_thread_comm(host_tid, reinterpret_cast<char*>(ext + 48));
+  memcpy(out, ext, sizeof ext);
+  *count = 28;
+  return 0;
+}
+
 void thread_retire() {
-  ThreadHost* th = current_thread();
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
   if (!th) return;
+  g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   live_remove(th);
   RetiredHold h;
