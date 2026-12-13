@@ -100,6 +100,9 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // Mach thread_info on a thread of this process named by its thread port:
 // THREAD_BASIC_INFO (3, 10 words), THREAD_IDENTIFIER_INFO (4, 6 words), or
 // THREAD_EXTENDED_INFO (5, 28 words). `*count` is in/out in 32-bit words.
+// User/system CPU times, run_state, suspend_count, thread_id/handle, and pth_name are
+// sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
+// and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
