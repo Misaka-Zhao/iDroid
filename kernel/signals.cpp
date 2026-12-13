@@ -610,23 +610,41 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 
 namespace {
 
-bool read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us, char* state) {
+enum class ProcStat { kOk, kGone, kError };
+
+ProcStat read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us, char* state) {
   char path[64];
   snprintf(path, sizeof path, "/proc/self/task/%d/stat", host_tid);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return (errno == ENOENT || errno == ESRCH) ? ProcStat::kGone : ProcStat::kError;
   char buf[1024];
-  ssize_t n = read(fd, buf, sizeof buf - 1);
+  size_t total = 0;
+  int rerr = 0;
+  while (total < sizeof buf - 1) {
+    ssize_t n = read(fd, buf + total, sizeof buf - 1 - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    rerr = errno;
+    break;
+  }
   close(fd);
-  if (n <= 0) return false;
-  buf[n] = 0;
+  if (rerr != 0) return (rerr == ENOENT || rerr == ESRCH) ? ProcStat::kGone : ProcStat::kError;
+  if (total == 0) return ProcStat::kError;
+  buf[total] = 0;
   // comm in (...) may contain spaces or ')': locate the last ')' before field 3 (state).
   const char* rp = strrchr(buf, ')');
-  if (!rp) return false;
+  if (!rp) return ProcStat::kError;
   char st = 0;
   unsigned long long ut = 0, kt = 0;
   if (sscanf(rp + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &st, &ut, &kt) != 3)
-    return false;
+    return ProcStat::kError;
   long hz = sysconf(_SC_CLK_TCK);
   if (hz <= 0) hz = 100;
   const uint64_t h = static_cast<uint64_t>(hz);
@@ -636,16 +654,22 @@ bool read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us
   *user_us = ticks_to_us(ut);
   *sys_us = ticks_to_us(kt);
   *state = st;
-  return true;
+  return ProcStat::kOk;
 }
 
 void read_proc_thread_comm(int32_t host_tid, char out[64]) {
   memset(out, 0, 64);
   char path[64];
   snprintf(path, sizeof path, "/proc/self/task/%d/comm", host_tid);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return;
-  ssize_t n = read(fd, out, 63);
+  ssize_t n;
+  do {
+    n = read(fd, out, 63);
+  } while (n < 0 && errno == EINTR);
   close(fd);
   if (n <= 0) {
     out[0] = 0;
@@ -708,8 +732,9 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
       }
     }
   } else {
-    if (!read_proc_thread_stat(host_tid, &user_us, &sys_us, &st) && thread_gone(host_tid))
-      return 4;
+    ProcStat ps = read_proc_thread_stat(host_tid, &user_us, &sys_us, &st);
+    if (ps == ProcStat::kGone) return 4;  // KERN_INVALID_ARGUMENT
+    if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
   }
 
   int32_t run_state = 1;  // TH_STATE_RUNNING
@@ -725,18 +750,19 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     int32_t info[10] = {};
     split_tv(user_us, &info[0], &info[1]);
     split_tv(sys_us, &info[2], &info[3]);
-    info[4] = 0;          // cpu_usage
+    info[4] = 0;          // cpu_usage (placeholder)
     info[5] = 1;          // POLICY_TIMESHARE
     info[6] = run_state;  // run_state
     info[7] = 0;          // flags
     info[8] = susp;       // suspend_count
-    info[9] = 0;          // sleep_time
+    info[9] = 0;          // sleep_time (placeholder)
     memcpy(out, info, sizeof info);
     *count = 10;
     return 0;
   }
 
-  // THREAD_EXTENDED_INFO (28 words, 112 bytes)
+  // THREAD_EXTENDED_INFO (28 words, 112 bytes): measured CPU times plus placeholder
+  // cpu_usage/sleep_time (0) and default Mach timeshare priorities (31/31/63).
   uint8_t ext[112] = {};
   uint64_t times_ns[2] = {user_us * 1000ull, sys_us * 1000ull};
   int32_t meta[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};

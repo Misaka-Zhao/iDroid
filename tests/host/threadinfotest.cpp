@@ -7,6 +7,7 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -165,6 +166,7 @@ static void check(bool ok, const char* what) {
 static constexpr uint32_t kMigThreadInfo = 3612;
 static constexpr int32_t kKernSuccess = 0;
 static constexpr int32_t kKernInvalidArgument = 4;
+static constexpr int32_t kKernFailure = 5;
 
 struct ReplyView {
   uint32_t id = 0;
@@ -278,6 +280,9 @@ int main() {
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 5, 28, 8, &rext), "self extended parsed");
   check(rext.ret == kKernSuccess && rext.count == 28, "self extended KERN_SUCCESS count 28");
   const uint8_t* eb = reinterpret_cast<const uint8_t*>(rext.words);
+  uint64_t ext_ns[2];
+  memcpy(ext_ns, eb, sizeof ext_ns);
+  check(ext_ns[0] + ext_ns[1] >= t2 * 1000ull, "self extended CPU time in nanoseconds >= basic");
   int32_t ext_meta[8];
   memcpy(ext_meta, eb + 16, sizeof ext_meta);
   check(ext_meta[1] == 1 && ext_meta[2] == 1 && ext_meta[5] == 31 && ext_meta[7] == 63,
@@ -287,7 +292,9 @@ int main() {
   // 4. Peer thread (/proc/self/task/<tid>/stat + comm + suspended state + retired).
   PeerState peer{};
   pthread_t pt{};
-  check(create_host_thread(&pt, nullptr, peer_main, &peer) == 0, "peer thread created");
+  int prc = create_host_thread(&pt, nullptr, peer_main, &peer);
+  check(prc == 0, "peer thread created");
+  if (prc != 0) fatal("create_host_thread failed: %d", prc);
   while (!peer.ready.load(std::memory_order_acquire)) usleep(500);
 
   ReplyView pb{};
@@ -295,6 +302,8 @@ int main() {
   check(pb.ret == kKernSuccess && pb.count == 10, "peer basic KERN_SUCCESS count 10");
   int32_t pbi[10];
   memcpy(pbi, pb.words, sizeof pbi);
+  check(pbi[0] >= 0 && pbi[1] >= 0 && pbi[1] < 1000000 && pbi[2] >= 0 && pbi[3] >= 0 && pbi[3] < 1000000,
+        "peer basic CPU time range");
   check(pbi[5] == 1 && (pbi[6] == 1 || pbi[6] == 3) && pbi[8] == 0, "peer basic running/waiting");
 
   ReplyView pidr{};
@@ -308,7 +317,26 @@ int main() {
   ReplyView pext{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 5, 28, 8, &pext), "peer extended parsed");
   check(pext.ret == kKernSuccess && pext.count == 28, "peer extended KERN_SUCCESS count 28");
+  uint64_t pext_ns[2];
+  memcpy(pext_ns, pext.words, sizeof pext_ns);
+  uint64_t pt1 = static_cast<uint64_t>(pbi[0]) * 1000000ull + static_cast<uint64_t>(pbi[1]) +
+                 static_cast<uint64_t>(pbi[2]) * 1000000ull + static_cast<uint64_t>(pbi[3]);
+  check(pext_ns[0] + pext_ns[1] >= pt1 * 1000ull, "peer extended CPU time in nanoseconds >= basic");
   check(strcmp(reinterpret_cast<const char*>(pext.words) + 48, "peer ) worker") == 0, "peer extended name");
+
+  // Unrecoverable procfs sampling failure (EMFILE) on a live peer must return KERN_FAILURE,
+  // not fabricated zero CPU times / running state.
+  struct rlimit orig_nofile{};
+  if (getrlimit(RLIMIT_NOFILE, &orig_nofile) == 0) {
+    struct rlimit zero_nofile = orig_nofile;
+    zero_nofile.rlim_cur = 0;
+    if (setrlimit(RLIMIT_NOFILE, &zero_nofile) == 0) {
+      ReplyView pfail{};
+      bool parsed = call_thread_info(PeerState::kPort, mig::Kobj::kThread, 3, 10, 8, &pfail);
+      (void)setrlimit(RLIMIT_NOFILE, &orig_nofile);
+      check(parsed && pfail.ret == kKernFailure, "live peer stat EMFILE returns KERN_FAILURE");
+    }
+  }
 
   // Suspended thread reports TH_STATE_STOPPED (2) and suspend_count == 1.
   ThreadHost* pth = peer.th.load(std::memory_order_acquire);
