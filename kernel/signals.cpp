@@ -700,7 +700,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     if (!self && thread_gone(host_tid)) return 4;
     uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
     memcpy(out, v, sizeof v);
-    *count = kWords;
+    // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
     return 0;
   }
 

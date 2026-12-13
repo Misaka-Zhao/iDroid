@@ -266,7 +266,7 @@ int main() {
                 static_cast<uint64_t>(b2[2]) * 1000000ull + static_cast<uint64_t>(b2[3]);
   check(t2 >= t1, "self basic CPU time monotonic");
 
-  // 2. Self THREAD_IDENTIFIER_INFO (flavor 4, count 6).
+  // 2. Self THREAD_IDENTIFIER_INFO (flavor 4, count 6; oversized count preserved like XNU).
   ReplyView rid{};
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rid), "self identifier parsed");
   check(rid.ret == kKernSuccess && rid.count == 6, "self identifier KERN_SUCCESS count 6");
@@ -274,6 +274,12 @@ int main() {
   memcpy(ids, rid.words, sizeof ids);
   check(ids[0] == static_cast<uint64_t>(gettid()), "self identifier thread_id == host tid");
   check(ids[1] == kSelfTsd && ids[2] == 0, "self identifier thread_handle == tsd");
+
+  ReplyView rid_big{};
+  check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 32, 8, &rid_big),
+        "self identifier oversized parsed");
+  check(rid_big.ret == kKernSuccess && rid_big.count == 32,
+        "self identifier oversized count preserved (matches XNU)");
 
   // 3. Self THREAD_EXTENDED_INFO (flavor 5, count 28).
   ReplyView rext{};

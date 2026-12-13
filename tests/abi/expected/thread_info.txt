@@ -3,7 +3,7 @@ basic self oversized: kr=0 count=10
 basic self running and timeshare: 1
 basic self times in range: 1
 identifier self: kr=0 count=6
-identifier self oversized: kr=0 count=6
+identifier self oversized: kr=0 count=32
 identifier self matches pthread_threadid_np: 1
 identifier self stable and handle nonzero: 1
 extended self: kr=0 count=28
