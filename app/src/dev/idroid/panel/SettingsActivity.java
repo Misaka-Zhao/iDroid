@@ -498,7 +498,7 @@ public final class SettingsActivity extends Activity {
         String current = Kernel.serial(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(20), dp(12), dp(20), dp(4));
+        content.setPadding(dp(24), dp(8), dp(24), dp(4));
         label(content, getString(R.string.settings_serial_detail, system, defaultSerial), 14, GREY);
         android.widget.EditText edit = new android.widget.EditText(this);
         edit.setSingleLine(true);
@@ -506,6 +506,9 @@ public final class SettingsActivity extends Activity {
         edit.setTextColor(WHITE);
         edit.setHintTextColor(GREY);
         edit.setHint(defaultSerial);
+        edit.setBackgroundResource(R.drawable.dialog_input_bg);
+        int fieldPad = dp(14);
+        edit.setPadding(fieldPad, dp(12), fieldPad, dp(12));
         edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -521,7 +524,7 @@ public final class SettingsActivity extends Activity {
         lp.topMargin = dp(12);
         content.addView(edit, lp);
 
-        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+        AlertDialog dialog = Dialogs.builder(this)
                 .setTitle(R.string.settings_serial)
                 .setView(content)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -554,7 +557,7 @@ public final class SettingsActivity extends Activity {
                 dialog.dismiss();
                 render();
                 if (before.equals(after)) return;
-                if (Kernel.hasFirmware(this) && !DownloadService.running()) {
+                if (Kernel.hasFirmware(this) && !DownloadService.running() && !Installer.busy()) {
                     offerSerialRestart(system);
                 } else {
                     android.widget.Toast.makeText(this, getString(R.string.settings_serial_saved, system),
@@ -566,7 +569,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void offerSerialRestart(String system) {
-        new android.app.AlertDialog.Builder(this)
+        Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.settings_serial_restart, system))
                 .setMessage(getString(R.string.settings_serial_restart_detail, system))
                 .setNegativeButton(R.string.update_later, null)
@@ -582,7 +585,7 @@ public final class SettingsActivity extends Activity {
                         });
                     }, "restart guest").start();
                 })
-                .show();
+                .show());
     }
 
     /**

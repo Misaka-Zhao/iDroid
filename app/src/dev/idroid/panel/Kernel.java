@@ -25,6 +25,7 @@ final class Kernel {
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
+    private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     static final int MAX_SERIAL_LENGTH = 32;
     private static final String SERIAL_FIRST = "CDFGHJKMNP";
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
@@ -563,9 +564,12 @@ final class Kernel {
         return isValidSerial(s) ? s : null;
     }
 
-    /** Default serial number for the current device (matching tools/fwprep/registry.go). */
+    /** Default serial number for the current device (matching tools/fwprep/registry.go and macos.go). */
     static String defaultSerial(Context c) {
-        return Device.current(c) == Device.PAD ? DEFAULT_PAD_SERIAL : DEFAULT_SERIAL;
+        Device d = Device.current(c);
+        if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
+        if (d == Device.MAC) return DEFAULT_MAC_SERIAL;
+        return DEFAULT_SERIAL;
     }
 
     /** The serial number that the guest OS will see on the next boot. */
@@ -606,8 +610,8 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (i + 1 < extra.size()) {
-                i++;  // every ikernel option takes one value
+            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
+                i++;  // every other ikernel option takes one value
             }
         }
         return effective;
