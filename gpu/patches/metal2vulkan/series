@@ -73,3 +73,4 @@ Uncovered-BGRA10_XR-blends-are-lowered-in-the-fragme.patch
 Preserve-feedback-loop-fallback-alongside-ordered-in.patch
 Keep-render-pass-self-dependencies-identical-across-.patch
 Keep-INPUT_ATTACHMENT-usage-on-attachment-views-when.patch
+Retain-fixed-function-two-plane-multiply-outside-inp.patch
