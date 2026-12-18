@@ -18,56 +18,51 @@ destination color in place (e.g. color slot >= IN_PLACE_COLORS, bare passes,
 or arrayed fetches), fall back to the fixed-function two-plane multiply in
 lowering (extended_unorm_color::plan) and emit the matching Vulkan blend
 state in linking (extended_blend::extended_blend_with via link/graphics.rs).
-Bump SEMANTICS_VERSION 2483 -> 2484 and add a slot-4 mixed-capability
+Bump SEMANTICS_VERSION 2488 -> 2489 and add a slot-4 mixed-capability
 regression test in engine_extended_range/targets.rs.
 
 Upstream-Status: Pending
 Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- .../lower/stage_io/extended_unorm_color.rs    |  28 ++-
+ .../lower/stage_io/extended_unorm_color.rs    |  22 +++
  .../src/pipeline/extended_blend.rs            |  15 +-
  .../src/pipeline/link/graphics.rs             |   9 +-
  .../tests/engine_extended_range/targets.rs    | 181 ++++++++++++++++--
- 5 files changed, 213 insertions(+), 22 deletions(-)
+ 5 files changed, 208 insertions(+), 21 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0a5c315af53287be39814faf67bc53ef2cfc7964..aa696cdb31411a8af8f412cb8497e77c09fb13e0 100644
+index 681c53885180e1499e8199cf238e327d26dbc09c..43392ae23293aea3c8f40fb353f1cc68de52074f 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2483;
-+pub const SEMANTICS_VERSION: u32 = 2484;
+-pub const SEMANTICS_VERSION: u32 = 2488;
++pub const SEMANTICS_VERSION: u32 = 2489;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index fbd764715ad7738838637b500a55f81d0cb5d552..8bbe3276c4812a81c7a8ad303a2db949eee5df3d 100644
+index 038b7ca414951b539d23d05a15e69e4cb9c247ab..13999f391e1006bb62e04c12ec8992ee1355177e 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -103,7 +103,17 @@ pub(super) fn plan(
-         if covered(e.pixel_format, &b, cx.profile) {
-             cx.precision.extend(notes(e.pixel_format, &b));
-         } else if shader_blend_supported(e.pixel_format, &b, cx.profile) {
--            plan_shader_blend(cx, color, e, &b)?;
-+            if plane_multiply(e.pixel_format, &b)
-+                && !cx.inputs.multisampled
-+                && !can_read_color_in_place(cx, color)
-+            {
-+                // Prefer ordered shader-emulated multiply when the destination color can be read
-+                // in place, and retain fixed-function two-plane multiply when it cannot (such as
-+                // color slots past `IN_PLACE_COLORS`, `bare` passes, or arrayed fetches).
-+                cx.precision.extend(notes(e.pixel_format, &b));
-+            } else {
-+                plan_shader_blend(cx, color, e, &b)?;
-+            }
-         } else {
-             return Err(refused_blend(e));
-         }
-@@ -118,6 +128,22 @@ pub(super) fn plan(
+@@ -104,6 +104,12 @@ pub(super) fn plan(
+         let pf = e.pixel_format;
+         if covered_on(pf, &b, e.first_alpha, cx.profile) {
+             cx.precision.extend(notes(pf, &b));
++        } else if plane_multiply(pf, &b)
++            && !cx.inputs.multisampled
++            && !can_read_color_in_place(cx, color)
++        {
++            // A bare pass or a slot beyond the in-place inputs still has fixed-function multiply.
++            cx.precision.extend(notes(pf, &b));
+         } else if shader_blend_supported(pf, &b, e.first_alpha, cx.profile) {
+             match plan_shader_blend(cx, color, e, &b) {
+                 Ok(()) => {}
+@@ -128,6 +134,22 @@ pub(super) fn plan(
      }))
  }
  
@@ -91,10 +86,10 @@ index fbd764715ad7738838637b500a55f81d0cb5d552..8bbe3276c4812a81c7a8ad303a2db949
      match e.plane {
          Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index a55940ff984cd581751b51fca9fc65b49b8a05e6..3205bd65aaca133b562c9f8c42e7a8adc8c1b4b3 100644
+index 89fbe7d74ead0c228d02595183fbde0bf4457662..57722be8813953f94fbdc040e39625b6bb8a5e8b 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -539,6 +539,19 @@ pub(crate) fn extended_blend_for(
+@@ -548,6 +548,19 @@ pub(crate) fn extended_blend_for(
      a: &ColorAttachmentDescriptor,
      first_alpha: bool,
      p: &DeviceProfile,
@@ -114,7 +109,7 @@ index a55940ff984cd581751b51fca9fc65b49b8a05e6..3205bd65aaca133b562c9f8c42e7a8ad
  ) -> Result<Option<ExtendedBlend>, Error> {
      use vk::BlendFactor as V;
      // Metal 4's placeholders resolve to their slot's own default first.
-@@ -557,7 +570,7 @@ pub(crate) fn extended_blend_for(
+@@ -566,7 +579,7 @@ pub(crate) fn extended_blend_for(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
@@ -124,10 +119,10 @@ index a55940ff984cd581751b51fca9fc65b49b8a05e6..3205bd65aaca133b562c9f8c42e7a8ad
              state: BlendState {
                  src_color: V::SRC_ALPHA,
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index e6fad2faa72ecd6d3dfdfce00a4e00ae23ecfddc..1e092adc5c6effa6023542305f13a85ba9db5ea2 100644
+index cdce9a104077b6da957bd81d986080acd4d9072a..a34d43b371014760ccfd86a05dfb12aeb1e48cd5 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -468,11 +468,18 @@ pub fn graphics_state(
+@@ -483,11 +483,18 @@ pub fn graphics_state(
                                  }
                                  true
                              });
@@ -148,7 +143,7 @@ index e6fad2faa72ecd6d3dfdfce00a4e00ae23ecfddc..1e092adc5c6effa6023542305f13a85b
                              )?,
                              false => None,
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 304f8cf7f8efa3dd7ec2432dc0ac99192918e850..0b67c3facd4712b5c18f954a4af353e920c2fd91 100644
+index 3edba802600d1807d5877bb4b89d4e6975156c9a..256b201ec8e9c9ac1300f44453c60628aef9fc42 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -1326,27 +1326,57 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
@@ -197,7 +192,7 @@ index 304f8cf7f8efa3dd7ec2432dc0ac99192918e850..0b67c3facd4712b5c18f954a4af353e9
 +                    (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD),
 +                    "ordered {kind} multiply"
 +                );
-+                let alpha = states[1].unwrap().blend.unwrap();
++                let alpha = states[3].expect("alpha plane at 3").blend.unwrap();
 +                assert_eq!(
 +                    (alpha.src_color, alpha.dst_color, alpha.color_op),
 +                    want_plane_blend,
@@ -227,7 +222,7 @@ index 304f8cf7f8efa3dd7ec2432dc0ac99192918e850..0b67c3facd4712b5c18f954a4af353e9
      }
  
      // 2. When 4 color attachments push the alpha plane to attachment 4 (`>= IN_PLACE_COLORS`),
-@@ -2062,3 +2092,118 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
+@@ -2391,3 +2421,118 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
      let words = relocate(&f, &linked.table).expect("relocate");
      check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
  }

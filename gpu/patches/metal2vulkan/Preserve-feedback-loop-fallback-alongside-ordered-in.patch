@@ -23,7 +23,7 @@ from enabling the attachment feedback loop:
   dynamically on IN_PLACE so own-inputs and bare variants share PushFields
   when AttachmentFeedbackLoopLayout is also enabled) and fall back cleanly to
   FetchedPlane when the alpha plane sits past IN_PLACE_COLORS or on bare
-  passes. Bump SEMANTICS_VERSION 2482 -> 2483.
+  passes. Bump SEMANTICS_VERSION 2487 -> 2488.
 - In the runtime render pass path, keep attachments already in
   ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (such as second planes) in that layout,
   write Set 3 descriptors with each target's actual layout, rebuild cached
@@ -36,6 +36,7 @@ from enabling the attachment feedback loop:
 
 Upstream-Status: Pending
 Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     | 15 ++-
  crates/metal2vulkan-runtime/src/floor.rs      | 55 ++++++-----
@@ -63,10 +64,10 @@ Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
  23 files changed, 402 insertions(+), 144 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..ce48bfb3a76f43b24917c54a1088e67804731c68 100644
+index 34cdc12574ccf5f6ca3b144603d8a2168b0af509..e7b7610b3e31e67009d38ce9afc969ccd5c09c2a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -302,6 +302,10 @@ pub(crate) struct Core {
+@@ -305,6 +305,10 @@ pub(crate) struct Core {
      /// loop's enable, which every render pipeline takes as dynamic state, to the colour aspect
      /// where it reads one through the loop (`crate::render_encoder`).
      pub(crate) feedback_loop: bool,
@@ -77,10 +78,10 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..ce48bfb3a76f43b24917c54a1088e678
      /// `VK_EXT_attachment_feedback_loop_dynamic_state`'s command, where device creation enabled the
      /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
      /// enable through it where it changes (`crate::command::Building::loop_needed`).
-@@ -1065,9 +1069,10 @@ impl Device {
-             (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
+@@ -1076,9 +1080,10 @@ impl Device {
          };
          let planes = profile.second_planes();
+         debug_assert_eq!(planes, capabilities.second_planes);
 -        // A device without the attachment feedback loop reads a colour attachment at the
 -        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
 -        let inputs = !capabilities.feedback_loop;
@@ -91,7 +92,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..ce48bfb3a76f43b24917c54a1088e678
          // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
          // queue's family, its push limit holds the window, and its limits the second-plane array
          // where `planes`.
-@@ -1199,10 +1204,11 @@ impl Device {
+@@ -1211,10 +1216,11 @@ impl Device {
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
@@ -104,7 +105,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..ce48bfb3a76f43b24917c54a1088e678
                  capabilities.tile_image_color_read,
                  capabilities.raster_order,
                  adreno_two_subpasses
-@@ -1268,6 +1274,7 @@ impl Device {
+@@ -1281,6 +1287,7 @@ impl Device {
              ticks,
              calibrated,
              feedback_loop: capabilities.feedback_loop,
@@ -113,10 +114,10 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..ce48bfb3a76f43b24917c54a1088e678
              tile_image_color_read: capabilities.tile_image_color_read,
              unified_layouts: capabilities.unified_layouts,
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5fe6de8d2 100644
+index da78890168016beefe4893eb78531ec14fb6db26..db98fca6860abde682c437b76edd390149323b6d 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1490,17 +1490,18 @@ pub struct Capabilities {
+@@ -1497,17 +1497,18 @@ pub struct Capabilities {
      pub attachment_reads: bool,
      /// The device lists the three of [`ATTACHMENT_READ_EXTENSIONS`] and reports their three
      /// features (`attachmentFeedbackLoopLayout`, `attachmentFeedbackLoopDynamicState` and
@@ -141,7 +142,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
      pub feedback_loop: bool,
      /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
      /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
-@@ -1532,8 +1533,9 @@ pub struct Capabilities {
+@@ -1539,8 +1540,9 @@ pub struct Capabilities {
      /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
      /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
      /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
@@ -153,8 +154,8 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
      pub raster_order: bool,
      /// The driver bugs the runtime works around on this device's driver, each a row of its
      /// driver-bug table that applies to the driver's ID and version; empty on most devices.
-@@ -1579,6 +1581,19 @@ pub struct Capabilities {
-     pub constant_views: bool,
+@@ -1588,6 +1590,19 @@ pub struct Capabilities {
+     pub(crate) fetch_elements: u32,
  }
  
 +impl Capabilities {
@@ -165,7 +166,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
 +    /// fetches and shader-emulated extended-range blends stay on chip in primitive order while
 +    /// preserving `feedback_loop` as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
 +    /// cannot take input usage.
-+    pub fn render_pass_inputs(&self) -> bool {
++    pub(crate) fn render_pass_inputs(&self) -> bool {
 +        !self.feedback_loop || (self.raster_order && !self.tile_image_color_read)
 +    }
 +}
@@ -173,7 +174,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
  impl std::fmt::Debug for Capabilities {
      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
          f.debug_struct("Capabilities")
-@@ -2028,9 +2043,14 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2037,9 +2052,14 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
      // The floor's limits hold the sampled-texture array's second elements
      // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
      let attachment_reads = true;
@@ -190,7 +191,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
          && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
          && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
          && device
-@@ -2049,6 +2069,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2058,6 +2078,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -201,7 +202,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
      let raster_order = !tile_image_color_read
          && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
          && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
-@@ -2057,17 +2081,6 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2066,17 +2090,6 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -220,7 +221,7 @@ index 7f191c0b89055dcf5b8497a9539aa17fa43e9e35..45bbcf538e1a108d201261e4edbf47d5
          && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if border_swizzle {
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 5b04f87a333154d12d03133395fe2dfff3dfea61..05b6ca19a6393272ae0347e175618fd86afcd22b 100644
+index af11469f0db2f363ef308afe3a17a6f44ebbd9d8..411af94ae2e45b54e3b0ff3f10a74238e3220ec1 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1527,7 +1527,7 @@ impl Pass {
@@ -281,10 +282,10 @@ index 5b04f87a333154d12d03133395fe2dfff3dfea61..05b6ca19a6393272ae0347e175618fd8
              }
          }
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..05d1a0b1ca9d1b29dc713fcfa84f0f4dafeb5852 100644
+index 90e232bb5cb3dbf838a393c8434f269170b87088..28a0d05b83dbe25385f836de723d676594b00a94 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2306,7 +2306,7 @@ fn lowered_content(
+@@ -2347,7 +2347,7 @@ fn lowered_content(
      let entries = &core.entries;
      let mut variant = VariantKey::new();
      variant.depth_range_fold = fold;
@@ -293,7 +294,7 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..05d1a0b1ca9d1b29dc713fcfa84f0f4d
      variant.tile_image_attachments = core.tile_image_color_read;
      let mut keys = translating(core, TranslatorCall::Render, || {
          (core.translator).render_variant_key(descriptor, &variant, budget, entries)
-@@ -2485,7 +2485,7 @@ impl RenderCompiled {
+@@ -2566,7 +2566,7 @@ impl RenderCompiled {
              translator.compile_render_pipeline(lowered, budget)
          })
          .map_err(Error::translation)?;
@@ -302,7 +303,7 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..05d1a0b1ca9d1b29dc713fcfa84f0f4d
              true => match bare() {
                  Ok(bare) => {
                      let compiled = translating(core, of, || {
-@@ -2680,7 +2680,7 @@ impl RenderCompiled {
+@@ -2765,7 +2765,7 @@ impl RenderCompiled {
              ..Fixed::of(pipeline)
          };
          let made = (|| {
@@ -312,7 +313,7 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..05d1a0b1ca9d1b29dc713fcfa84f0f4d
              }
              let passes = &core.render_passes;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081c229d01d 100644
+index 2e2f4a7b1e6105eb7c35484211983ce5fd7a3911..68f597b3c29e05983d24b6dc52e0f5e01a33f877 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1339,12 +1339,13 @@ fn begin(
@@ -335,7 +336,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
          pass.objects = Some(crate::render_pass::begun(core, &pass)?);
      }
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
-@@ -3210,8 +3211,8 @@ impl RenderCommandEncoder {
+@@ -3221,8 +3222,8 @@ impl RenderCommandEncoder {
          if self.inputs.is_none() {
              let set = building.input_set(core)?;
              // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
@@ -346,7 +347,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
              let views = (self.pass.colors.iter())
                  .map(Option::as_ref)
                  .chain(self.pass.planes.iter().map(Some))
-@@ -3219,7 +3220,7 @@ impl RenderCommandEncoder {
+@@ -3230,7 +3231,7 @@ impl RenderCommandEncoder {
                  .enumerate()
                  .filter_map(|(color, t)| {
                      let t = t.filter(|t| crate::render_pass::own_input(t))?;
@@ -355,7 +356,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
                  });
              with_input_writes(set, views, |writes| {
                  // SAFETY: the set is the command buffer's, which no pending work names; each view
-@@ -3462,7 +3463,7 @@ impl RenderCommandEncoder {
+@@ -3474,7 +3475,7 @@ impl RenderCommandEncoder {
              self.rendering()?;
          }
          // Flush any deferred secondary with conservative stores and the pre-move layouts
@@ -364,7 +365,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
          self.execute_deferred(false);
          if self.begun {
              self.discard_allowed = false;
-@@ -3482,6 +3483,26 @@ impl RenderCommandEncoder {
+@@ -3494,6 +3495,26 @@ impl RenderCommandEncoder {
                  t.layout = looped;
              }
          }
@@ -391,7 +392,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
          // A read declaration that covers an attachment now held out of its home layout.
          let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
          self.declared.held |= held;
-@@ -6362,7 +6383,7 @@ impl RenderCommandEncoder {
+@@ -6413,7 +6434,7 @@ impl RenderCommandEncoder {
  
      /// Make a deferred pass before its begin or the first interruption needs its twin.
      fn ensure_pass_objects(&mut self) -> Result<(), Error> {
@@ -400,7 +401,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
              let building = (self.building.as_mut())
                  .expect("an encoder holds its command buffer's recording until it ends");
              let objects = crate::render_pass::begun_for(
-@@ -6370,6 +6391,7 @@ impl RenderCommandEncoder {
+@@ -6421,6 +6442,7 @@ impl RenderCommandEncoder {
                  &self.pass,
                  false,
                  self.discard_allowed,
@@ -408,7 +409,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
              )?;
              building.keep_render_pass(objects.held());
              self.pass.objects = Some(objects);
-@@ -6399,7 +6421,7 @@ impl RenderCommandEncoder {
+@@ -6450,7 +6472,7 @@ impl RenderCommandEncoder {
                  objects
                      .inheritance()
                      .and_then(|inheritance| building.secondary(&inheritance))
@@ -417,7 +418,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
                  let mut rendering = self.pass.inheritance_rendering();
                  let inheritance =
                      vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering);
-@@ -6550,7 +6572,13 @@ impl RenderCommandEncoder {
+@@ -6601,7 +6623,13 @@ impl RenderCommandEncoder {
          let own = {
              let building = (self.building.as_ref())
                  .expect("an encoder holds its command buffer's recording until it ends");
@@ -432,7 +433,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
          };
          if !self.begun {
              let building = (self.building.as_mut())
-@@ -7109,7 +7137,7 @@ mod input_write_tests;
+@@ -7164,7 +7192,7 @@ mod input_write_tests;
  /// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
  fn with_input_writes(
      set: vk::DescriptorSet,
@@ -441,7 +442,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
      write: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
  ) {
      let Some(first) = views.next() else {
-@@ -7118,12 +7146,12 @@ fn with_input_writes(
+@@ -7173,12 +7201,12 @@ fn with_input_writes(
      };
      let mut infos = [(0, [vk::DescriptorImageInfo::default()]); IN_PLACE_COLORS as usize];
      let mut count = 0;
@@ -457,7 +458,7 @@ index eeaca1178bf536ed14507a805c87b63e87971ad3..bac029fb81f6eee7aeb7fa6d48c7d081
          count = at + 1;
      }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 92256fcb157161d5eeffc639dca91153ddbd62f8..d26d1baa1c4ff447b205fde750458a272ad9f73e 100644
+index bf684b4aeef95f47c96a494776dd6a7bd6534a3c..99ffe28c7ae9b3fc9ef125cd67e855c7cc72e4b9 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -146,6 +146,11 @@ pub(crate) struct Shape {
@@ -531,7 +532,7 @@ index 92256fcb157161d5eeffc639dca91153ddbd62f8..d26d1baa1c4ff447b205fde750458a27
          };
          if two_subpasses {
              let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-@@ -1008,15 +1029,16 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
+@@ -1010,15 +1031,16 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
          && desc.visibility_result_buffer.is_none()
  }
  
@@ -551,7 +552,7 @@ index 92256fcb157161d5eeffc639dca91153ddbd62f8..d26d1baa1c4ff447b205fde750458a27
  ///
  /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
  pub(crate) fn begun_for(
-@@ -1024,8 +1046,9 @@ pub(crate) fn begun_for(
+@@ -1026,8 +1048,9 @@ pub(crate) fn begun_for(
      pass: &Pass,
      inputs: bool,
      allow_discard: bool,
@@ -562,7 +563,7 @@ index 92256fcb157161d5eeffc639dca91153ddbd62f8..d26d1baa1c4ff447b205fde750458a27
  }
  
  fn begun_form(
-@@ -1033,6 +1056,7 @@ fn begun_form(
+@@ -1035,6 +1058,7 @@ fn begun_form(
      pass: &Pass,
      allow_discard: bool,
      inputs: bool,
@@ -570,7 +571,7 @@ index 92256fcb157161d5eeffc639dca91153ddbd62f8..d26d1baa1c4ff447b205fde750458a27
  ) -> Result<Begun, Error> {
      let passes = &core.render_passes;
      let mut laid: Vec<Laid> = Vec::new();
-@@ -1123,6 +1147,7 @@ fn begun_form(
+@@ -1125,6 +1149,7 @@ fn begun_form(
          resolves,
          depth_stencil,
          depth_stencil_resolve,
@@ -628,7 +629,7 @@ index 65cf373d598003115b0e5ea507ed83854e9a7f01..a201149ed6bdb277faf657ad016a39d6
                  linear: alone,
              });
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index cce20e8049a9182f783ce430f666bc28b33f57ae..da48a24963955ba3db1d2d9b67311b27c6c9c772 100644
+index 8ced5de193c19c72eb11bd4b5a062ec8a40d50b0..0ff9a0a0115cfd8c7353905b8c297552b38bc352 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
 @@ -497,7 +497,7 @@ mod on_device {
@@ -637,14 +638,14 @@ index cce20e8049a9182f783ce430f666bc28b33f57ae..da48a24963955ba3db1d2d9b67311b27
              let planes = core.translator.profile().second_planes();
 -            let inputs = !core.feedback_loop;
 +            let inputs = core.render_pass_inputs;
-             let made = (buffers, planes, inputs);
+             let made = (buffers, planes, inputs, core.arrays.fetch_elements);
              let memory = unsafe {
                  core.instance
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index f0e7649ec69619dc6d0298732f05017e618cddbc..edab6a69543aea2e1c2c3723c221579ddff5a6d5 100644
+index 2b4bf8c2e1437c2eff02def9f1cf9b09e2cece6f..c44c1c93c386178ce0d81953da683eab9ad3e988 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -101,21 +101,30 @@ pub(crate) mod on_device {
+@@ -102,21 +102,30 @@ pub(crate) mod on_device {
      /// device without the loop, the input attachment usage, where the read may go in place
      /// (`inputs`).
      fn form(device: &Device, looped: bool, inputs: bool) -> Form {
@@ -683,10 +684,10 @@ index f0e7649ec69619dc6d0298732f05017e618cddbc..edab6a69543aea2e1c2c3723c221579d
  
      /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188acf403d1 100644
+index 9cf994fd5916e07c65fc0b3571cdcbe1579c695c..2fc42f453a4ac3a1af43b54c9638b5df55b405a5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -3296,11 +3296,19 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+@@ -3352,11 +3352,19 @@ fn fetch_elements_follows_available_descriptor_headroom() {
  
  /// A driver reporting both `ATTACHMENT_READ_EXTENSIONS` and
  /// `VK_EXT_rasterization_order_attachment_access` without coherent `VK_EXT_shader_tile_image`
@@ -708,7 +709,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
      let mut device = at_the_floor();
      device
          .extensions
-@@ -3308,6 +3316,13 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3364,6 +3372,13 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
      for feature in ATTACHMENT_READS {
          *(feature.field)(&mut device.features) = vk::TRUE;
      }
@@ -722,7 +723,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
      device
          .extensions
          .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
-@@ -3317,22 +3332,23 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3373,22 +3388,23 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          .rasterization_order_color_attachment_access = vk::TRUE;
  
      let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
@@ -750,7 +751,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
      );
      assert_eq!(
          caps.features
-@@ -3341,22 +3357,22 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3397,22 +3413,22 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          vk::TRUE
      );
      for ext in ATTACHMENT_READ_EXTENSIONS {
@@ -778,7 +779,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
          .extensions
          .contains(&VkExtension::KhrDynamicRenderingLocalRead));
      assert!(enables
-@@ -3366,7 +3382,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3422,7 +3438,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          .extensions
          .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
  
@@ -787,7 +788,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
      device
          .extensions
          .push(ash::ext::shader_tile_image::NAME.to_owned());
-@@ -3376,9 +3392,10 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3432,9 +3448,10 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          .shader_tile_image_color_read_access = vk::TRUE;
      device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
      let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
@@ -799,7 +800,7 @@ index 9b51ee8704fac2c5c0e8c754e0fa0d1e693ad877..d4bee12e803938379b43215b23245188
  
      // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
      device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
-@@ -3386,6 +3403,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3442,6 +3459,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
      assert!(tiled.feedback_loop);
      assert!(tiled.tile_image_color_read);
      assert!(!tiled.raster_order);
@@ -1042,10 +1043,10 @@ index cbfaf3c3e605bf5e4c86deeba0e9277ad559c5a2..050a65ff4dd17b46b1a71fae0ff4697b
              let counters = device.counters();
              let before = counters.metrics().visibility_queries_split;
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be5b8f85e9 100644
+index 830ea1a77c04f8e6e133aa6efa26670ff66a8d89..d40bdececeb81b61e0a9a996883812549f56bf47 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2121,7 +2121,7 @@ impl Device {
+@@ -2196,7 +2196,7 @@ impl Device {
          // Without the loop, a colour render target whose swapchain gives its images the input
          // attachment usage is its own input in a render pass object's subpass, at home in the
          // general layout, the one such a pass renders it in (`crate::render_pass`).
@@ -1054,7 +1055,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be
              && plan.aspects == vk::ImageAspectFlags::COLOR
              && (swapchain.image_usage).contains(
                  vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
-@@ -3505,7 +3505,7 @@ fn check_over(
+@@ -3606,7 +3606,7 @@ fn check_over(
      // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
      let renders = plan.aspects == vk::ImageAspectFlags::COLOR
          && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -1063,7 +1064,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be
          plan.linear_inputs = true;
          plan.linear_inputs = fits(laid_extent(core, shape, plan, laid));
      }
-@@ -4338,7 +4338,7 @@ fn planned(
+@@ -4460,7 +4460,7 @@ fn planned(
      // which is what a device compresses none of, not the layout. Else a pass that attaches it
      // takes the no inputs form.
      let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
@@ -1072,7 +1073,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be
          && properties.is_some()
          && plan.aspects == vk::ImageAspectFlags::COLOR
          && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-@@ -4383,7 +4383,7 @@ fn planned(
+@@ -4505,7 +4505,7 @@ fn planned(
      // Without the loop, the second plane of a colour render target takes the input attachment
      // usage where the device's image format query makes it so at the texture's extent
      // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
@@ -1081,7 +1082,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be
          plan.plane_inputs = true;
          plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
      }
-@@ -10585,7 +10585,7 @@ impl Device {
+@@ -10992,7 +10992,7 @@ impl Device {
              format: plan.format,
              usage: plan.linear_usage(),
              looped: plan.reads_attachments() && self.core().feedback_loop,
@@ -1091,15 +1092,15 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..7134fe47f716d9d12c26244c2ca087be
                  && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
              view_formats: plan.view_formats.clone(),
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index a03c6cff29337b65ce2c8e6c9db29b350b5e74bb..0a5c315af53287be39814faf67bc53ef2cfc7964 100644
+index 64ca3a2ae9f571aa18ad02fe9c8a588bc879a56f..681c53885180e1499e8199cf238e327d26dbc09c 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2482;
-+pub const SEMANTICS_VERSION: u32 = 2483;
+-pub const SEMANTICS_VERSION: u32 = 2487;
++pub const SEMANTICS_VERSION: u32 = 2488;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -1221,7 +1222,7 @@ index 38703a9c3104cf9923050c2687d9e0c6933678fc..e66d4a4abd9b3ec1425d84c8ea8b4b83
  
  /// The texel of color `color`, as its element reads it: at the calling fragment's own texel, at
 diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
-index 2ee0721c1e952017679ee89235cbdf079c3f404e..12ca4d6e9f2867c236ed1bb632e7e552e17f922f 100644
+index 4d8991f256fddfb91ee30e39723538b8d2f089fe..a07af67871656eca3994b3d7d5611e929b47abc0 100644
 --- a/crates/metal2vulkan/src/tests/engine_fragment.rs
 +++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
 @@ -712,6 +712,100 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachment

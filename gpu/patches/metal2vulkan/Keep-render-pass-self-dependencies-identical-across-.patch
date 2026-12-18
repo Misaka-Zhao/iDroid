@@ -39,10 +39,10 @@ Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
  5 files changed, 230 insertions(+), 50 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index bac029fb81f6eee7aeb7fa6d48c7d081c229d01d..cceab5752b600dbb8db1aaf71e9a12035da9e951 100644
+index 68f597b3c29e05983d24b6dc52e0f5e01a33f877..6af935a868ecc742114cc70a1633419d985be806 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3493,7 +3493,6 @@ impl RenderCommandEncoder {
+@@ -3505,7 +3505,6 @@ impl RenderCommandEncoder {
                      &self.pass,
                      own,
                      self.discard_allowed,
@@ -50,7 +50,7 @@ index bac029fb81f6eee7aeb7fa6d48c7d081c229d01d..cceab5752b600dbb8db1aaf71e9a1203
                  )?
              };
              let building = (self.building.as_mut())
-@@ -6391,7 +6390,6 @@ impl RenderCommandEncoder {
+@@ -6442,7 +6441,6 @@ impl RenderCommandEncoder {
                  &self.pass,
                  false,
                  self.discard_allowed,
@@ -58,7 +58,7 @@ index bac029fb81f6eee7aeb7fa6d48c7d081c229d01d..cceab5752b600dbb8db1aaf71e9a1203
              )?;
              building.keep_render_pass(objects.held());
              self.pass.objects = Some(objects);
-@@ -6577,7 +6575,6 @@ impl RenderCommandEncoder {
+@@ -6628,7 +6626,6 @@ impl RenderCommandEncoder {
                  &self.pass,
                  true,
                  allow_discard,
@@ -67,7 +67,7 @@ index bac029fb81f6eee7aeb7fa6d48c7d081c229d01d..cceab5752b600dbb8db1aaf71e9a1203
          };
          if !self.begun {
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242a95509b6 100644
+index 99ffe28c7ae9b3fc9ef125cd67e855c7cc72e4b9..6195b2ef15bbd4c7a42375420da5f9a8d9cfc22f 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -146,11 +146,6 @@ pub(crate) struct Shape {
@@ -187,7 +187,7 @@ index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242
          };
          if two_subpasses {
              let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-@@ -1033,12 +1039,11 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
+@@ -1035,12 +1041,11 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
  ///
  /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
  pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
@@ -202,7 +202,7 @@ index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242
  ///
  /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
  pub(crate) fn begun_for(
-@@ -1046,9 +1051,8 @@ pub(crate) fn begun_for(
+@@ -1048,9 +1053,8 @@ pub(crate) fn begun_for(
      pass: &Pass,
      inputs: bool,
      allow_discard: bool,
@@ -213,7 +213,7 @@ index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242
  }
  
  fn begun_form(
-@@ -1056,7 +1060,6 @@ fn begun_form(
+@@ -1058,7 +1062,6 @@ fn begun_form(
      pass: &Pass,
      allow_discard: bool,
      inputs: bool,
@@ -221,7 +221,7 @@ index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242
  ) -> Result<Begun, Error> {
      let passes = &core.render_passes;
      let mut laid: Vec<Laid> = Vec::new();
-@@ -1147,7 +1150,6 @@ fn begun_form(
+@@ -1149,7 +1152,6 @@ fn begun_form(
          resolves,
          depth_stencil,
          depth_stencil_resolve,
@@ -230,10 +230,10 @@ index d26d1baa1c4ff447b205fde750458a272ad9f73e..e0f5da50583573c7830a1f3ee06b4242
      let begin = kept.pass(core, &shape)?;
      let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..994a24bafcd282b842b210bd78a286d96adc3f36 100644
+index 76d1bd90395f7b2776458b390824999a3c594481..0ac290540cd37ce14bc509a27e2f7f2fdbbf5aaa 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1051,6 +1051,7 @@ labels! {
+@@ -1061,6 +1061,7 @@ labels! {
      TextureFactsSweep = "texture_facts_sweep",
      TextureViews = "texture_views",
      TextureViewsOfCubes = "texture_views_of_cubes",
@@ -319,10 +319,10 @@ index 0ccd6cdd57c0cb97e9036f08f20195e0d76cc354..86315c5ff476a52021743e06c68da76d
  fn single_sample_colour_own_inputs_takes_two_subpasses() {
      let one = |colors: &[vk::Format]| Form {
 diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-index 740199c44615c96627b96c54ac0f49c6eb033948..82e3db59653178663c92e81c508db9d68b287552 100644
+index ff78ea5604cece5faf538acc734136777b724239..3f36828f2213388ea62cf7d56683d797f086c012 100644
 --- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-@@ -1160,7 +1160,6 @@ mod on_device {
+@@ -1162,7 +1162,6 @@ mod on_device {
          d.fragment = Some(function(&blend, "exf_fetch_blend"));
          d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
          each_device(Label::TwoPlaneSurfaceFetch, |name, _, device| {
@@ -330,7 +330,7 @@ index 740199c44615c96627b96c54ac0f49c6eb033948..82e3db59653178663c92e81c508db9d6
              let state = state(name, &device, &d);
              let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                  .unwrap_or_else(|e| panic!("{name}: {e}"));
-@@ -1169,7 +1168,9 @@ mod on_device {
+@@ -1171,7 +1170,9 @@ mod on_device {
                  let (buffer, surfaced, at, rows) =
                      surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
                  let alpha = surfaced.object().alpha_plane().expect("its alpha plane");
@@ -341,7 +341,7 @@ index 740199c44615c96627b96c54ac0f49c6eb033948..82e3db59653178663c92e81c508db9d6
                  let command_buffer = queue.command_buffer().expect("a command buffer");
                  let mut encoder = (command_buffer
                      .render_command_encoder(&pass(&[Some(&surfaced)], None)))
-@@ -1222,4 +1223,117 @@ mod on_device {
+@@ -1224,4 +1225,117 @@ mod on_device {
              drop((state, queue));
          });
      }

@@ -26,16 +26,16 @@ that verifies both Attachment::input() and the resolved pixels.
 Upstream-Status: Pending
 Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
 ---
- .../src/tests/extended_range.rs               | 174 ++++++++++++++++++
+ .../src/tests/extended_range.rs               | 178 ++++++++++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  crates/metal2vulkan-runtime/src/texture.rs    |   7 +-
- 3 files changed, 179 insertions(+), 3 deletions(-)
+ 3 files changed, 183 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
-index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350e82c299d 100644
+index 7cc29ec484758b47ba5135607426d013d5cd9bc7..72c81e1d4780ae501d4d732067a09bb791d9e75f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
-@@ -1165,4 +1165,178 @@ mod on_device {
+@@ -1351,4 +1351,182 @@ mod on_device {
              println!("{name}: extended-range targets render as Metal stores them");
          });
      }
@@ -65,10 +65,10 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +        const SIDE: u32 = 4;
 +        const SAMPLES: u32 = 4;
 +        let clear = [0.25f64, 0.5, 0.75, 0.5];
-+        let src = [1.0f32, 0.25, -0.25, 0.5];
++        let src = [1.0f32, 0.25, -0.25, 1.0];
 +        // DestinationAlpha / OneMinusDestinationAlpha / Add:
-+        // dst.a = 0.5 => result = 0.5 * src + 0.5 * dst = [0.625, 0.375, 0.25, 0.5].
-+        let want = codes([0.625, 0.375, 0.25, 0.5]);
++        // dst.a = 0.5 => result = 0.5 * src + 0.5 * dst = [0.625, 0.375, 0.25, 0.75].
++        let want = codes([0.625, 0.375, 0.25, 0.75]);
 +
 +        let mut pd = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
 +        pd.fragment = Some(function("rt6_fill_rgba16float"));
@@ -103,7 +103,8 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +            if core.render_pass_inputs && msaa.takes_input() {
 +                assert!(
 +                    view.input(),
-+                    "{name}: attachment view must keep INPUT_ATTACHMENT usage when                      render_pass_inputs holds (feedback_loop={})",
++                    "{name}: attachment view must keep INPUT_ATTACHMENT usage when \
++                     render_pass_inputs holds (feedback_loop={})",
 +                    core.feedback_loop
 +                );
 +            } else if !core.render_pass_inputs {
@@ -121,7 +122,8 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +                        panic!("{name}: unexpected refusal without inputs/tile-image: {other:?}")
 +                    }
 +                    Ok(_) => panic!(
-+                        "{name}: uncovered BGRA10_XR blend requires input attachments or coherent                          tile images"
++                        "{name}: uncovered BGRA10_XR blend requires input attachments or coherent \
++                         tile images"
 +                    ),
 +                }
 +            }
@@ -185,13 +187,14 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +            run(name, &cb);
 +
 +            let row = (SIDE as usize) * 8;
++            let image = (row * (SIDE as usize)) as u64;
 +            let mut bytes = vec![0u8; row * (SIDE as usize)];
 +            let region = Region {
 +                origin: [0; 3],
 +                size: [SIDE, SIDE, 1],
 +            };
 +            resolved
-+                .get_bytes(&mut bytes, row as u64, bytes.len() as u64, region, 0, 0)
++                .get_bytes(&mut bytes, row as u64, image, region, 0, 0)
 +                .unwrap_or_else(|e| panic!("{name}: get_bytes: {e}"));
 +            for (px, chunk) in bytes.chunks_exact(8).enumerate() {
 +                let b = u16::from_le_bytes([chunk[0], chunk[1]]) >> 6;
@@ -207,7 +210,8 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +                }
 +            }
 +            println!(
-+                "extended_range_shader_blend_msaa: {name}: feedback_loop={} render_pass_inputs={}                  4x BGRA10_XR blend exact",
++                "extended_range_shader_blend_msaa: {name}: feedback_loop={} render_pass_inputs={} \
++                 4x BGRA10_XR blend exact",
 +                core.feedback_loop, core.render_pass_inputs
 +            );
 +            drop((cb, queue, state, resolved, msaa, buffers));
@@ -215,22 +219,22 @@ index 63159280dd91cec2f9b7f26a264fb49802af87f0..d80a65788d2b1c13609c57ac4be20350
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 994a24bafcd282b842b210bd78a286d96adc3f36..5b2cac38d1f493356473fb004770d88ad86c09bb 100644
+index 0ac290540cd37ce14bc509a27e2f7f2fdbbf5aaa..395705d455c64cfa1c9e47dd346d2d309763a27d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -452,6 +452,7 @@ labels! {
-     ExportedOvers = "exported_overs",
-     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
+@@ -455,6 +455,7 @@ labels! {
+     PaddedPhotoPlanes = "padded_photo_planes",
+     PaddedPhotoHeap = "padded_photo_heap",
      ExtendedRangeKernels = "extended_range_kernels",
 +    ExtendedRangeShaderBlendMsaa = "extended_range_shader_blend_msaa",
      ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
      ExtendedRangeTargets = "extended_range_targets",
      FailedIdleWait = "failed_idle_wait",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 7134fe47f716d9d12c26244c2ca087be5b8f85e9..ab943d0c885abb5ea1521407971a88fc41efc71a 100644
+index d40bdececeb81b61e0a9a996883812549f56bf47..69a98f1098a39600e8403da92ef0e63f56ef7ffc 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -8535,8 +8535,9 @@ pub(crate) trait TextureObject {
+@@ -8908,8 +8908,9 @@ pub(crate) trait TextureObject {
                  }))
              }
          };
@@ -242,7 +246,7 @@ index 7134fe47f716d9d12c26244c2ca087be5b8f85e9..ab943d0c885abb5ea1521407971a88fc
          // no input attachment usage, whatever its image's, as a drawable's takes the usage its
          // consumer's swapchain gives it: under `dynamicRenderingLocalRead`, a rendering that does
          // not state its attachments' concurrent accesses takes every attachment whose layout and
-@@ -8545,7 +8546,7 @@ pub(crate) trait TextureObject {
+@@ -8918,7 +8919,7 @@ pub(crate) trait TextureObject {
          // for which a driver may prepare the image as each rendering begins.
          let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
          let usage = match usage.unwrap_or(image.made_usage) {
