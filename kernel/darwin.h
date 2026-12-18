@@ -12,7 +12,7 @@ namespace idroid::darwin {
 enum : int {
   EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
   EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
-  ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
+  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
@@ -47,6 +47,10 @@ inline constexpr int AT_REMOVEDIR_ = 0x80;
 // Apple's rm sends this private flag for directories it may remove without
 // materialising their dataless contents (Darwin AT_REMOVEDIR_DATALESS).
 inline constexpr int AT_REMOVEDIR_DATALESS_ = 0x100;
+
+// kern.ipc.maxsockbuf: the most a socket buffer holds (XNU's SB_MAX, 8 MiB). A machine with
+// a small mbuf pool lowers it (a 6 MiB Mac in CI); the socket options and the sysctl agree.
+inline constexpr int kSbMax = 8 * 1024 * 1024;
 
 // struct stat64 (Darwin, 144 bytes).
 struct timespec_ { int64_t sec; int64_t nsec; };
@@ -100,8 +104,17 @@ int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool 
 // The same for both ends of a rename, 0 where the source is missing (the rename says so).
 int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
+// On macOS, tracking a document assigns it an ID unless a safe save supplies
+// the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_TRACKED_ = 0x40;
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
+// The caller holds the inode stripe for the whole comparison and update.
+int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
+                        uint32_t desired, uint32_t* actual);
+int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next);
+int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
+                     uint32_t* document, bool finish = false, bool* readable = nullptr);
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
 // date and refuses to move the finished file out without it reading back (inferred from its
@@ -123,7 +136,7 @@ void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& 
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System
-// volume (/System outside /System/Volumes/Data, /usr, /bin, /sbin).
+// volume (/System outside its writable Data and Hardware mounts, /usr, /bin, /sbin).
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);

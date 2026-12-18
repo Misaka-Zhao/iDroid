@@ -36,6 +36,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
 
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
@@ -86,7 +87,7 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
-                if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -112,8 +113,7 @@ public final class SettingsActivity extends Activity {
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
-            boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
-            macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+            macTouchDetail.setText(MacTouchMode.get(getSharedPreferences("panel", MODE_PRIVATE)).label);
         }
     }
 
@@ -465,7 +465,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current != Device.WATCH;
-            case APPS: return current.ios();
+            case APPS: return current.ios() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
@@ -942,6 +942,11 @@ public final class SettingsActivity extends Activity {
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
         }
+        if (current == Device.MAC) {
+            indexSetting(R.string.settings_mac_resolution,
+                    "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+        }
         indexSetting(R.string.settings_refresh,
                 "refresh hz 120hz 90hz 60hz 30hz pro motion 刷新率 高刷 卡顿 自动 限帧 "
                         + searchTranslations(R.string.settings_refresh_auto,
@@ -962,29 +967,40 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_performance,
                 "performance overlay fps frame rate 性能 浮层 帧率", Page.DISPLAY,
                 R.drawable.ic_ui_home_display, indigo);
-        if (Gpu.carriesTurnip(this)) {
-            indexSetting(R.string.settings_gpu_driver,
-                    "gpu driver vulkan turnip adreno mesa 显卡 驱动 骁龙 系统 自动 "
-                            + searchTranslations(R.string.settings_gpu_driver_auto,
-                                    R.string.settings_gpu_driver_turnip, R.string.settings_gpu_driver_system),
+        if (Gpu.carriesBundledDriver(this)) {
+            List<Gpu.DriverMode> modes = Gpu.driverModes(this);
+            boolean panvk = modes.contains(Gpu.DriverMode.PANVK);
+            StringBuilder words = new StringBuilder("gpu driver vulkan 显卡 驱动 系统 自动");
+            if (modes.contains(Gpu.DriverMode.TURNIP))
+                words.append(" turnip adreno mesa 骁龙 ").append(searchTranslations(R.string.settings_gpu_driver_turnip));
+            if (panvk)
+                words.append(" panvk mali mesa ").append(searchTranslations(R.string.settings_gpu_driver_panvk));
+            words.append(' ').append(searchTranslations(R.string.settings_gpu_driver_auto,
+                    R.string.settings_gpu_driver_system));
+            indexSetting(R.string.settings_gpu_driver, words.toString(),
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
             String driverTitle = getString(R.string.settings_gpu_driver);
-            for (Gpu.DriverMode mode : Gpu.DriverMode.values()) {
+            for (Gpu.DriverMode mode : modes) {
+                String wordsForMode = "gpu driver vulkan "
+                        + (mode == Gpu.DriverMode.TURNIP ? "turnip adreno mesa 骁龙 "
+                                : mode == Gpu.DriverMode.PANVK ? "panvk mali mesa " : "")
+                        + searchTranslations(mode.label);
                 indexOption(getString(mode.label), Page.DISPLAY, driverTitle,
-                        "gpu driver vulkan turnip adreno mesa " + searchTranslations(mode.label),
-                        R.drawable.ic_ui_home_display, indigo);
+                        wordsForMode, R.drawable.ic_ui_home_display, indigo);
             }
-            indexSetting(R.string.settings_turnip_mode,
-                    "turnip vulkan gpu renderer ubwc sysmem 显卡 渲染 安全模式 "
-                            + searchTranslations(R.string.settings_turnip_safe,
-                                    R.string.settings_turnip_ubwc_hint, R.string.settings_turnip_ubwc,
-                                    R.string.settings_turnip_sysmem),
-                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-            String turnipTitle = getString(R.string.settings_turnip_mode);
-            for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
-                indexOption(getString(mode.label), Page.DISPLAY, turnipTitle,
-                        "turnip gpu renderer ubwc sysmem " + searchTranslations(mode.label),
-                        R.drawable.ic_ui_home_display, indigo);
+            if (Gpu.carriesTurnip(this)) {
+                indexSetting(R.string.settings_turnip_mode,
+                        "turnip vulkan gpu renderer ubwc sysmem 显卡 渲染 安全模式 "
+                                + searchTranslations(R.string.settings_turnip_safe,
+                                        R.string.settings_turnip_ubwc_hint, R.string.settings_turnip_ubwc,
+                                        R.string.settings_turnip_sysmem),
+                        Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+                String turnipTitle = getString(R.string.settings_turnip_mode);
+                for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+                    indexOption(getString(mode.label), Page.DISPLAY, turnipTitle,
+                            "turnip gpu renderer ubwc sysmem " + searchTranslations(mode.label),
+                            R.drawable.ic_ui_home_display, indigo);
+                }
             }
             indexSetting(R.string.settings_advanced_graphics,
                     "advanced graphics gpu vulkan 高级 图形 显卡 渲染", Page.DISPLAY,
@@ -1024,7 +1040,7 @@ public final class SettingsActivity extends Activity {
             }
             if (current == Device.MAC) {
                 indexSetting(R.string.settings_mac_touch,
-                        "trackpad touch input mac 触控板 触屏 鼠标", Page.CONTROLS,
+                        "trackpad touch mouse input mac 触控板 触屏 鼠标", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
@@ -1036,7 +1052,14 @@ public final class SettingsActivity extends Activity {
         }
 
         // APPS
-        if (available(Page.APPS)) {
+        if (current == Device.MAC) {
+            indexSetting(R.string.mac_dmg,
+                    "mac dmg disk image extract apps hfs apfs 安装 应用 解包 提取 磁盘映像", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.files_mac_downloads,
+                    "mac downloads files finder 文件 下载 访达 传输", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+        } else if (available(Page.APPS)) {
             indexSetting(R.string.ipa_pick,
                     "ipa tipa install package 安装 应用 包", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
@@ -1418,6 +1441,25 @@ public final class SettingsActivity extends Activity {
         }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
+        if (current == Device.MAC) {
+            boolean desktopOverride = MacDesktopPrefs.load(this).enabled;
+            Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
+            int[] dm = Device.macLocalDisplayMetrics(this);
+            int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2]);
+            String dims = geom[0] + "\u00d7" + geom[1];
+            String detail = desktopOverride
+                    ? getString(R.string.settings_mac_resolution_desktop_override)
+                    : cap == Device.MacResolutionCap.AUTO
+                            ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+            TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
+                    R.string.settings_mac_resolution_help,
+                    desktopOverride ? null : v -> chooseMacResolution(cap, dm));
+            if (desktopOverride && detailView != null) {
+                LinearLayout rowView = (LinearLayout) detailView.getParent().getParent();
+                rowView.setAlpha(0.55f);
+                if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
+            }
+        }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
@@ -1436,15 +1478,19 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
-        if (Gpu.carriesTurnip(this)) {
+        if (Gpu.carriesBundledDriver(this)) {
+            List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             Gpu.DriverMode driver = Gpu.DriverMode.current(this);
+            if (!modes.contains(driver)) driver = Gpu.DriverMode.AUTO;
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(getString(R.string.settings_advanced_graphics));
-            row(gpu, getString(R.string.settings_gpu_driver), getString(driver.label),
-                    v -> chooseDriverMode(driver));
-            ui.row(gpu, getString(R.string.settings_turnip_mode),
-                    getString(R.string.settings_turnip_detail, getString(mode.label)),
-                    R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            final Gpu.DriverMode shown = driver;
+            row(gpu, getString(R.string.settings_gpu_driver), getString(shown.label),
+                    v -> chooseDriverMode(shown));
+            if (Gpu.carriesTurnip(this))
+                ui.row(gpu, getString(R.string.settings_turnip_mode),
+                        getString(R.string.settings_turnip_detail, getString(mode.label)),
+                        R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
     }
@@ -1512,19 +1558,9 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String label = getString(R.string.settings_mac_touch);
-            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
             LinearLayout input = group(null);
-            macTouchDetail = row(input, label,
-                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
-                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
-                        ui.choose(label, modes, currentSelected, which -> {
-                            boolean wantTrackpad = which == 1;
-                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
-                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
-                            render();
-                        });
-                    });
+            macTouchDetail = row(input, getString(R.string.settings_mac_touch),
+                    getString(MacTouchMode.get(prefs).label), v -> MacTouchMode.choose(ui, prefs));
             boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
@@ -1533,7 +1569,8 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
-            ui.footer(input, getString(R.string.settings_mac_touch_external));
+            ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
+                    getString(R.string.settings_mac_touch_external));
         }
     }
 
@@ -1541,6 +1578,13 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_apps);
         Device current = Device.current(this);
         LinearLayout g = group(null);
+        if (current == Device.MAC) {
+            row(g, getString(R.string.mac_dmg), getString(R.string.mac_dmg_detail),
+                    v -> MacApps.choose(this));
+            row(g, getString(R.string.files_mac_downloads), getString(R.string.mac_downloads_detail),
+                    v -> MacApps.downloads(this));
+            return;
+        }
         row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
@@ -1805,6 +1849,25 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void chooseMacResolution(Device.MacResolutionCap current, int[] dm) {
+        Device.MacResolutionCap[] all = Device.MacResolutionCap.values();
+        int[] allCaps = new int[all.length];
+        for (int i = 0; i < all.length; i++) allCaps[i] = all[i].maxWidth;
+        int[] choiceCaps = MacDesktop.localResolutionChoiceCaps(allCaps, dm[0], dm[1], dm[2]);
+        String[] labels = new String[choiceCaps.length];
+        for (int i = 0; i < choiceCaps.length; i++) {
+            int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2]);
+            String dims = g[0] + "\u00d7" + g[1];
+            labels[i] = choiceCaps[i] == 0
+                    ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+        }
+        int checked = MacDesktop.selectedLocalResolutionIndex(choiceCaps, current.maxWidth, dm[0], dm[1], dm[2]);
+        ui.choose(getString(R.string.settings_mac_resolution), labels, checked, which -> {
+            Device.MacResolutionCap.fromMaxWidth(choiceCaps[which]).save(this);
+            render();
+        });
+    }
+
     private void chooseRefreshMode(Gpu.RefreshMode current) {
         Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
         String[] labels = new String[modes.length];
@@ -1816,11 +1879,12 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDriverMode(Gpu.DriverMode current) {
-        Gpu.DriverMode[] modes = Gpu.DriverMode.values();
-        String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_gpu_driver), labels, current.ordinal(), which -> {
-            modes[which].save(this);
+        List<Gpu.DriverMode> modes = Gpu.driverModes(this);
+        String[] labels = new String[modes.size()];
+        for (int i = 0; i < modes.size(); i++) labels[i] = getString(modes.get(i).label);
+        int selected = Math.max(0, modes.indexOf(current));
+        ui.choose(getString(R.string.settings_gpu_driver), labels, selected, which -> {
+            modes.get(which).save(this);
             render();
         });
     }
@@ -2054,8 +2118,8 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+        if (Installer.busy()) {  // Deletion would wait for the installer worker.
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         java.util.List<Device> installed = new java.util.ArrayList<>();
@@ -2081,8 +2145,8 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
-                    if (Installer.busy()) {  // an IPA came while the dialog was open
-                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                    if (Installer.busy()) {  // Work started while the dialog was open.
+                        android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     deleting = true;
@@ -2773,7 +2837,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (Installer.busy()) {
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (Setup.needed(this)) {

@@ -39,8 +39,8 @@
 //   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
 //     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
-//   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
-//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
+//   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
+//     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
 //     zeros;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
@@ -190,7 +190,34 @@ struct Picture {
   uint64_t bytes_per_row;
   bool rgba16f;
 };
-inline constexpr int kMaxFps = 30;
+inline constexpr int kMaxFps = 60;
+// Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
+// allowing bounded early delivery (period / 10) for VSync jitter. Steady refresh-rate swaps
+// do not phase-beat against the throttle, idle gaps reset the deadline without accumulating
+// burst credit, and sustained faster-than-refresh input stays capped at `cap_fps`.
+struct ScanPacer {
+  uint64_t next_scan_us = 0;
+
+  uint64_t wait_us(uint64_t now_us, int cap_fps) {
+    if (!next_scan_us || cap_fps <= 0) return 0;
+    const uint64_t period = 1000000ULL / static_cast<uint64_t>(cap_fps);
+    const uint64_t early = period / 10;
+    const uint64_t max_deadline = now_us + period + early;
+    if (next_scan_us > max_deadline) next_scan_us = now_us + period;
+    const uint64_t earliest = next_scan_us > early ? next_scan_us - early : 0;
+    return now_us < earliest ? earliest - now_us : 0;
+  }
+
+  void note_scan(uint64_t now_us, int cap_fps) {
+    if (cap_fps <= 0) return;
+    const uint64_t period = 1000000ULL / static_cast<uint64_t>(cap_fps);
+    const uint64_t early = period / 10;
+    if (!next_scan_us || now_us > next_scan_us + early || next_scan_us > now_us + period + early)
+      next_scan_us = now_us + period;
+    else
+      next_scan_us += period;
+  }
+};
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.

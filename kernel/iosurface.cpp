@@ -1147,10 +1147,9 @@ void after_fork(bool child) {
 
 void reset_after_fork() {
   // Held, perhaps, by another thread on execve (which does not run before_fork).
-  // Never call vm::release() here: inherited VM/memobj locks are not reset until
-  // trap::reset_sync_after_fork(), and spawn/exec paths drop the address space in reset().
+  // Fork orphans are collected in after_fork(true) with pre-reserved capacity, and
+  // spawn/exec paths drop the address space in reset(); do not touch g_local here.
   new (&g_local_lock) std::mutex();
-  collect_fork_orphans_locked();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
@@ -1507,6 +1506,15 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
 
 void unhold(uint32_t id) {
   if (detach(id)) drop_global(id);
+}
+
+bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at) {
+  Local l;
+  if (!local(id, &l) || !l.in_ram || base < l.addr + kStatePage || length > l.len ||
+      base - l.addr > l.len - length)
+    return false;
+  *at = l.ram_at + (base - l.addr);
+  return true;
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

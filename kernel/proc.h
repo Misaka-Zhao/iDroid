@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include <atomic>
+#include <vector>
 
 #include "cred.h"
 #include "trap.h"
@@ -17,6 +18,11 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 
+// Private file-table helpers have no guest PID. Pair every successful
+// clone_helper with wait_helper so pid 1 can collect abandoned helpers.
+int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg);
+int wait_helper(int pid, int* status, bool nohang = false);
+
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
@@ -24,7 +30,12 @@ void* shared_slot(const char* name, size_t size);
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 // process's counters. False if there is no such process.
 std::atomic<uint32_t>* events_word();
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
+struct ExitWatch;
+void unwatch_exit(ExitWatch* watch);
+// A knote passes a null handle at registration and keeps the resulting
+// handle until detach. After collection, false still returns its exit status.
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch = nullptr);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
@@ -43,12 +54,26 @@ uint32_t watch_signal(int32_t dsig);
 // process table lock. Writes the stored path to `canonical_out` when non-null.
 void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
 
+// Reads and validates the guest _posix_spawnattr prefix (16 bytes) via trap::copy_in.
+// Returns 0 when attr_size is 0 or 16 readable guest bytes are copied into `out`.
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
+
+// Resolves the executable path for posix_spawn, copying and validating guest
+// _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
+// When `actions_out` is non-null, writes the validated action snapshot into it so the
+// caller can execute file actions without re-reading guest memory.
+// Returns 0 or a Darwin errno.
+int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
+                       char* host_out, char* canonical_out,
+                       std::vector<uint8_t>* actions_out = nullptr);
+
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+[[noreturn]] void exec_image(const char* path, const char* invoked_path, const char* const* argv,
+                             const char* const* envp);
 
-// The guest process is ending (exit or a fatal signal): release its kernel objects.
+// Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
@@ -104,7 +129,18 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe insi
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
-int32_t memorystatus_level();
+// Publish the percentage and the validity of the latest poll together.
+struct MemoryPressure {
+  int16_t level;
+  bool incomplete;
+
+  MemoryPressure sample(long total_kb, long avail_kb) const {
+    if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return {level, true};
+    return {static_cast<int16_t>(static_cast<__int128>(avail_kb) * 100 / total_kb), false};
+  }
+};
+MemoryPressure memory_pressure();
+inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
@@ -128,13 +164,10 @@ ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
 // then 1), or -1 when it is not shed at that level.
 int shed_tier(const char* path, long pct, const ShedLevels& levels);
-// Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
-// and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
-bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                       int tier0_appex_count);
-// Finds children of this process that died without saying so (see proc.cpp). Returns
-// whether it has children that run.
-bool poll_children();
+// Maximum processes to shed this tick given host memory and the live count of
+// restartable widget, poster and wallpaper extensions. Zero leaves them alone.
+int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                int early_appex);
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
@@ -249,14 +282,24 @@ bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the running executable image carries a container-bypass entitlement (published at
+// exec in shared process state so remote sandbox_check queries use the running image's policy
+// even if the executable on disk is later replaced).
+void set_sandbox_bypass(bool bypass);
+bool sandbox_bypass_of_pid(int32_t pid);
 // Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
 // Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
 // into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
 void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
-void set_container(int32_t pid, const char* path);
+bool set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Directly indexed, per-Proc-locked snapshot of the calling process's own container path
+// (avoids taking the global process-table lock or scanning PIDs).
+bool self_container(char* out, size_t cap);
+// Lock-free check for whether the calling process currently has a non-empty container.
+bool has_container();
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
@@ -274,6 +317,11 @@ struct Info {
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
+trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
+trap::Sys get_darwin_role(int32_t pid);
+bool task_role_of_pid(int32_t pid, int32_t* role);
+bool set_task_role_of_pid(int32_t pid, int32_t role);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);

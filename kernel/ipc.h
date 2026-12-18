@@ -97,6 +97,8 @@ bool audit_session_has_port(int32_t asid);
 uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
+// The same for the thread port of kobject_key `key`, whatever names it has now.
+void kobject_destroy_key(uint64_t key);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
@@ -111,7 +113,10 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
+  MACH_SEND_TOO_LARGE = 0x1000000e,
+  MACH_SEND_INVALID_TYPE = 0x1000000f,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
   MACH_RCV_TIMED_OUT = 0x10004003,

@@ -14,6 +14,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -238,6 +239,8 @@ void rearmed() {
 }  // namespace
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
 }
@@ -253,7 +256,8 @@ namespace proc {
 std::atomic<uint32_t>* events_word() { return nullptr; }  // no process watcher
 bool poll_children() { return false; }
 int32_t self_pid() { return 1; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}

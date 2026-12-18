@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -144,6 +145,40 @@ var codePatches = []codePatch{
 	// display gamut for UIKit assets and the GPU compositor's formats.
 	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
 		words: []uint32{0x52800020}},
+	// QuartzCore (24B156, software compositor): keep the P3 display gamut above for UIKit
+	// asset lookup, but avoid 16-bit half-float (RGBAh) and 10-bit XR layer backing stores
+	// and float CGImage uploads when backboardd composites in software. The software
+	// compositor decodes RGBAh per pixel in scalar C++ (~17% of backboardd CPU) and
+	// outputs to an 8-bit framebuffer anyway. GPU boots never load idroid-cpu.
+	// - -[CALayer setContentsFormat:] and -[CAContext setContentsFormat:]: map RGBAh (1)
+	//   and RGBA10XR (2) to RGBA8 (0); keep A8, Gray8, and Automatic.
+	{addr: 0x1843BA9B8, cpuSubcache: ".01", sum: "2c8870d72f1e0a0cf3d194f6fa218f26f0f9a0ae77a8a335efc7aa752e52c153",
+		words: []uint32{0x52800005}},
+	{addr: 0x1843BA9D4, cpuSubcache: ".01", sum: "147a04645f5a40bf4d5a84eebf022aa160ae1c5b325c7a1ef69493c6a130983a",
+		words: []uint32{0x52800005}},
+	{addr: 0x1846BCAD0, cpuSubcache: ".01", sum: "13aceca952f6f4e04032aff97fae374cadec753577c92bdbefabfd9faf545c24",
+		words: []uint32{0x52800014}},
+	{addr: 0x1846BCAEC, cpuSubcache: ".01", sum: "5a7693a0a597a8865b91806a3d6315e532018f70d18673d358bd13284013856f",
+		words: []uint32{0x52800014}},
+	// - CABackingStoreUpdate_ (Automatic format): select 8-bit ARGB8 (1) / opaque XRGB8 (3)
+	//   instead of RGBA16/RGBAh/RGBA10XR when wide/deep colors are drawn, while keeping
+	//   A8/Gray8/LA8 monochrome downgrades intact.
+	{addr: 0x1843BB1F0, cpuSubcache: ".01", sum: "9aced62970cf0b22c407ffc3d7d3d7cae3dc9a7f33e212cb786b86f782c2fc29",
+		words: []uint32{0x52800028, 0x52800029}},
+	{addr: 0x1843BB2DC, cpuSubcache: ".01", sum: "48b2df7daa105fb300e957e3fc7ad60dd28e690cc64f62c7eac85f95f36a4ab5",
+		words: []uint32{0x52800029}},
+	{addr: 0x1843BB2F0, cpuSubcache: ".01", sum: "c310696d87da492876d669b9837d4c6e29cdea31cd83fae21050e7500549db2c",
+		words: []uint32{0x52800028, 0x52800069}},
+	// - CA::Render image upload: reject float formats (RGBAh/RGBAf/RGBXh/RGBAf32) from the
+	//   direct-copy mask and blockset component mapper so they fall back once to
+	//   create_image_by_rendering, which takes its 8-bit ARGB8/XRGB8 path (where the
+	//   bitmap context helper already converts extended color spaces to standard RGB).
+	{addr: 0x1843B5CA4, cpuSubcache: ".01", sum: "df7b8a9d1e3939df8e4d3d042a6c0b55b2066f213c11dff5a87192d24b538a10",
+		words: []uint32{0xD293E5E8, 0xF2AFFFA8}},
+	{addr: 0x18446CD48, cpuSubcache: ".01", sum: "9c0bf977d029fcc97581d7f19e0fcce16ec55d24d4bb4905dacc55224adcb7cd",
+		words: []uint32{0x1A88C120}},
+	{addr: 0x184407E84, cpuSubcache: ".01", sum: "c77d194655edf3b9173ac47e74a520696b69bb54a0dc9f54d435d1a3eefa5983",
+		words: []uint32{0x14000014}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
@@ -249,6 +284,29 @@ var codePatches = []codePatch{
 	// lazily when Camera opens.
 	{addr: 0x1B0929CE8, phone: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
 		words: []uint32{0xD503201F}},
+	// AirPlaySupport (24B156): AirPlay's real-time audio connection always registers with
+	// rtPTPClockServer, which makes a CM8021ASClock on its first client. That needs the
+	// kernel's IOTimeSync gPTP services, which ikernel does not have, so audio to a HomePod
+	// never starts (-16060), even with forceAirPlay2NTP (airplay.go) timing the session
+	// over NTP. Run the server on host time instead. In
+	// rtPTPClockServer_registerClientInternal, server->clock (x20 + 0x10) becomes
+	// CFRetain(CMClockGetHostTimeClock()) with no error: bl the stubs at 0x2300DDD40 and
+	// 0x2300DD6D0, str x0, [x20, #0x10], mov w0, #0, then nop over the old call and its
+	// error branch.
+	{addr: 0x229366CC8, phone: true, sum: "317b8e10c436d1fbeeac46a1cafd61454a2065094bf7358c18f8dcdd6e0f1fcc",
+		words: []uint32{branch(0x229366CC8, 0x2300DDD40) | 0x80000000, branch(0x229366CCC, 0x2300DD6D0) | 0x80000000,
+			0xF9000A80, 0x52800000, 0xD503201F, 0xD503201F}},
+	// Its snapshot (sub_229366A88) maps host time h and h + 1 s through
+	// CM8021ASClockGetClockTimeForHostTime, which gives kCMTimeInvalid for any other clock.
+	// Make both CMTimeMaximum(h, h) (the stub at 0x2300DE040, x0 = x1 = sp + 0x40): PTP time
+	// is host time at rate 1. The grandmaster outputs stay zero and equal, so its retry loop
+	// ends.
+	{addr: 0x229366B18, phone: true, sum: "91022e14e8c56f352a3a5ba7648def667b8febcce5b0d53e3f737029dabafc4e",
+		words: []uint32{0x910103E0}}, // add x0, sp, #0x40
+	{addr: 0x229366B38, phone: true, sum: "7ea2dcc43a918c6b5740cb8103c81f68b8f4d4a588f63c84371eb715408678a9",
+		words: []uint32{branch(0x229366B38, 0x2300DE040) | 0x80000000, 0x910103E0}},
+	{addr: 0x229366B5C, phone: true, sum: "27b44ae046e4fe6856c456d0d2b573ccbbb3e71ba58c0e4327f5a2fbd26ac7d3",
+		words: []uint32{branch(0x229366B5C, 0x2300DE040) | 0x80000000}},
 }
 
 const posterPC = 0x222D56470
@@ -729,13 +787,23 @@ var watchCodePatches = []codePatch{
 	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
+// macOS 27.2.1 (26B131, MacBookAir10,1).
+const macNativeGlyphAddr = 0x18F2F57EC
+
+// libsystem_malloc's xzone pointer-range reservation
 // probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
 // Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
 // strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
 // watchCodePatches, this patch is required with and without a GPU and is never restored.
 var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
+
+	// CoreUI's metric-centred symbol glyphs: use the existing native-size
+	// rasterizer for small glyphs too (mov w26, #0). The 2x bitmap is valid,
+	// but its Core Image downsample returns transparent pixels on the guest
+	// Metal path. IconServices then caches just the coloured enclosure.
+	// Choose the scale before CoreUI computes both the transform and the bounds.
+	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1292,7 +1360,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-9\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm
+	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
 func refreshCachePatches(root string) error {
@@ -1440,7 +1508,33 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+const macCachePatchVersion = "mac-5\n"
+
+// The index still points at the old, empty symbols after upgrading CoreUI.
+// Drop only the generated indexes before login. IconServices reuses the shared
+// image store, including all the unrelated app icons.
+func clearMacIconIndexes(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	indexes, err := fs.Glob(r.FS(), "private/var/folders/??/*/C/com.apple.iconservices/store.index")
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, p := range indexes {
+		if st, err := r.Lstat(p); err == nil && st.Mode().IsRegular() {
+			if err := r.Remove(p); err != nil && !os.IsNotExist(err) {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -1461,14 +1555,29 @@ func refreshMacCachePatches(root string) error {
 		return nil
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == macCachePatchVersion {
+	previous, err := os.ReadFile(stamp)
+	if err == nil && string(previous) == macCachePatchVersion {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	if err := repairMacOSData(root); err != nil {
-		return err
+	// mac-4 already has the data repairs. The icon-only upgrade need not
+	// rewrite preferences or rebuild the launchd directories a second time.
+	if string(previous) != "mac-4\n" {
+		if err := repairMacOSData(root); err != nil {
+			return err
+		}
+	}
+	switch string(previous) {
+	case "", "mac-1\n", "mac-2\n", "mac-3\n", "mac-4\n":
+		// Only invalidate on caches that received the glyph fix. A damaged
+		// icon cache must not prevent a boot or affect other users' indexes.
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == macNativeGlyphAddr }) {
+			if err := clearMacIconIndexes(root); err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS icon indexes: %v\n", err)
+			}
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err

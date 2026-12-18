@@ -16,6 +16,7 @@
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
+//	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
 //
 // Progress goes to stdout, one line at a time, for the app to show:
 //
@@ -40,6 +41,8 @@ func main() {
 		err = ls(os.Args[2:])
 	case "extract":
 		err = extractCmd(os.Args[2:])
+	case "mac-apps":
+		err = macAppsCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
 	case "camera":
@@ -72,6 +75,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
+       fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json

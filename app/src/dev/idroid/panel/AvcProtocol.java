@@ -7,11 +7,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 
-/** One admission byte followed by IAV1 (AVC) or IHV1 (HEVC) framing with big-endian u32s. */
+/** VideoToolbox link framing. All lengths and tags are big-endian u32s. */
 final class AvcProtocol {
+    // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
+    static final int AVC = 1, HEVC = 2, VP9 = 8, AV1 = 16, SURFACES = 64;
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
-        return 0x80 | (avc ? 1 : 0) | (hevcMain && hevcMain10P010 ? 2 : 0);
+        return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
     private static final int MAX_SAMPLE = 4 * 1024 * 1024;
@@ -19,7 +21,7 @@ final class AvcProtocol {
     private static final byte[] VIDEO_Y = videoLevels(235);
     private static final byte[] VIDEO_UV = videoLevels(240);
     final int width, height;
-    final boolean hevc, tenBit;
+    final boolean hevc, tenBit, surfaces, vp9, av1;
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
     private final HashSet<Long> pending = new HashSet<>();
@@ -95,14 +97,28 @@ final class AvcProtocol {
     AvcProtocol(DataInputStream in) throws IOException {
         this.in = in;
         int magic = in.readInt();
+        surfaces = (magic & 0x80000000) != 0;
+        magic &= 0x7fffffff;
         hevc = magic == 0x49485631;
-        if (!hevc && magic != 0x49415631) throw new IOException("Bad video header");
+        vp9 = magic == 0x49565039; // IVP9
+        av1 = magic == 0x49414f31; // IAO1 (IAV1 already denotes AVC)
+        if (!hevc && !vp9 && !av1 && magic != 0x49415631) throw new IOException("Bad video header");
         width = in.readInt();
         height = in.readInt();
         if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 ||
                 width > 4096 || height > 4096 || width * height > 4096 * 2304)
             throw new IOException("Bad dimensions");
-        if (hevc) {
+        if (vp9 || av1) {
+            int n = in.readInt();
+            if (n < 0 || n > 65535) throw new IOException("Bad configuration length");
+            byte[] record = new byte[n];
+            in.readFully(record);
+            tenBit = n != 0 && configurationDepth(record);
+            sps = pps = null;
+            // MediaCodec accepts av1C. Its optional VP9 CodecPrivate is
+            // a different format from vpcC, so use the in-band headers.
+            csd0 = av1 && n != 0 ? ByteBuffer.wrap(record) : null;
+        } else if (hevc) {
             ByteBuffer vps = parameter(32);
             sps = parameter(33);
             pps = parameter(34);
@@ -116,6 +132,23 @@ final class AvcProtocol {
             csd0 = sps;
             tenBit = false;
         }
+    }
+
+    // WebM VP Codec ISO Media File Format Binding §2 and AV1 ISOBMFF §2.3.
+    // Limit the bridge to the 4:2:0 profiles supported by the pixel pool.
+    private boolean configurationDepth(byte[] b) throws IOException {
+        if (vp9) {
+            if (b.length < 12 || b[0] != 1 || b[1] != 0 || b[2] != 0 || b[3] != 0 ||
+                    ((b[10] & 255) << 8 | b[11] & 255) != b.length - 12)
+                throw new IOException("Invalid vpcC");
+            int depth = (b[6] & 255) >> 4;
+            if ((b[6] & 14) > 2 || !(b[4] == 0 && depth == 8 || b[4] == 2 && depth == 10))
+                throw new IOException("Unsupported VP9 profile");
+            return depth == 10;
+        }
+        if (b.length < 4 || (b[0] & 255) != 0x81 || (b[1] & 0xe0) != 0 || (b[2] & 0x3c) != 0x0c)
+            throw new IOException("Unsupported av1C");
+        return (b[2] & 0x40) != 0;
     }
 
     // Only the parameter sets arrive without Annex B start codes.
@@ -192,10 +225,15 @@ final class AvcProtocol {
         if (size != -1) throw new IOException("Unexpected video request");
         size = in.readInt();
         if (size == 0) return 0; // no tag or payload
-        if (size < 4 || size > MAX_SAMPLE) throw new IOException("Bad access unit size");
+        if (size < (vp9 || av1 ? 1 : 4) || size > MAX_SAMPLE) throw new IOException("Bad access unit size");
         if (Integer.toUnsignedLong(in.readInt()) != submitted + 1) throw new IOException("Bad input tag");
         if (size > data.length) data = new byte[Math.min(MAX_SAMPLE, size * 2)];
         in.readFully(data, 0, size);
+        if (vp9 || av1) {
+            if (vp9 ? (data[0] & 0xc0) != 0x80 : (data[0] & 0x81) != 0)
+                throw new IOException("Invalid video packet");
+            return size;
+        }
         if (data[0] != 0 || data[1] != 0 ||
                 !(data[2] == 1 || (size >= 5 && data[2] == 0 && data[3] == 1)))
             throw new IOException("Expected Annex B access unit");
@@ -204,8 +242,42 @@ final class AvcProtocol {
             if (size < start + 3 || (data[start] & 0x81) != 0 ||
                     (data[start + 1] & 0xf8) != 0 || (data[start + 1] & 7) == 0)
                 throw new IOException("Bad HEVC NAL header");
+        } else {
+            size = stripTrailingNonVcl(data, size);
         }
         return size;
+    }
+
+    // Per ITU-T H.264 7.4.1.2.3, SEI (6), AUD (9), and filler (12) NALs after VCL slices
+    // start a new Annex B access unit. Some AVCC/MP4 streams append a trailing SEI after
+    // an IDR slice, which stalls Samsung Exynos s5p-mfc-dec on the first picture.
+    // Strip only trailing SEI/AUD/filler suffixes that follow the last VCL slice.
+    static int stripTrailingNonVcl(byte[] buf, int len) {
+        boolean seenVcl = false;
+        int trailingStart = -1;
+        int i = 0;
+        while (i + 3 < len) {
+            int sc = 0;
+            if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1)
+                sc = 4;
+            else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+                sc = 3;
+            if (sc == 0) {
+                i++;
+                continue;
+            }
+            int type = buf[i + sc] & 31;
+            if (type >= 1 && type <= 5) {
+                seenVcl = true;
+                trailingStart = -1;
+            } else if (seenVcl && (type == 6 || type == 9 || type == 12)) {
+                if (trailingStart < 0) trailingStart = i;
+            } else {
+                trailingStart = -1;
+            }
+            i += sc + 1;
+        }
+        return trailingStart > 0 ? trailingStart : len;
     }
 
     // The decoder can return older frames while we wait for an input buffer. Register
@@ -224,6 +296,19 @@ final class AvcProtocol {
 
     // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。
     boolean awaitingLatest() { return pending.contains(submitted * 1000); }
+
+    // A Mac client can wait for its only outstanding picture before sending
+    // more input. Keep that reply open through transient TRY_AGAIN_LATERs.
+    // A codec reordering B frames may actually need more input, so the wait
+    // must end. Once the client has queued more pictures, allow pipelining
+    // up to the lead limit. A negative timeout ends this reply.
+    long hevcWaitUs(long elapsedMs, boolean tryAgain) {
+        int depth = pending.size();
+        long remaining = (depth == 1 ? 250 : 18) - elapsedMs;
+        if (depth == 0 || remaining <= 0) return -1;
+        if (depth > 1 && depth < 12) return tryAgain ? -1 : 0;
+        return Math.min(remaining, 10) * 1000;
+    }
 
     int takeTag(long pts) throws IOException {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
