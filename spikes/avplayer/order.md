@@ -38,7 +38,7 @@ package dev.idroid.panel;
 final class DisplayLink { static final boolean LOADED = false; }
 EOF
 javac --release 8 -encoding UTF-8 -cp "$sdk" -d "$out/classes" \
-  "$src"/{CameraYuv,AvcProtocol,VideoFrames,VideoDecoderLink}.java \
+  "$src"/{CameraYuv,AvcProtocol,VideoFrames,VideoDecoderLink,AerialDecoder}.java \
   "$out/DisplayLink.java" spikes/avplayer/AvcOrder.java
 "$ANDROID_HOME/build-tools/36.0.0/d8" --lib "$sdk" --min-api 31 \
   --output "$out/test.jar" "$out"/classes/dev/idroid/panel/*.class

@@ -30,6 +30,7 @@
 #include <new>
 
 #include "avc.h"
+#include "iokit.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "ipc.h"
@@ -1765,6 +1766,9 @@ static bool has_decoder_abi() {
     }
     avc::active = t;
     avc::active.mac_codecs = codecs;
+    avc::active.aerial = t.mac && !strcmp(g_exe_path, avc::kMacAerial);
+    avc::active.panel_width = iokit::g_panel_width;
+    avc::active.panel_height = iokit::g_panel_height;
     return true;
   }
   return false;

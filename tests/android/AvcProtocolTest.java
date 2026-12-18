@@ -21,7 +21,12 @@ public final class AvcProtocolTest {
     }
 
     private static AvcProtocol open(ByteBuffer data) throws IOException {
-        return new AvcProtocol(new DataInputStream(new ByteArrayInputStream(data.array(), 0, data.position())));
+        return open(data, false);
+    }
+
+    private static AvcProtocol open(ByteBuffer data, boolean aerialReady) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(data.array(), 0, data.position()));
+        return new AvcProtocol(in, in.readInt(), aerialReady);
     }
 
     private static void sample(ByteBuffer data, int tag, byte[] unit) {
@@ -244,6 +249,33 @@ public final class AvcProtocolTest {
         reject("invalid OBU", IOException.class, () -> open(invalid).readSample());
     }
 
+    private static void aerial() throws IOException {
+        ByteBuffer layers = ByteBuffer.wrap(hex("0000000140010c000001420109"));
+        if (AvcProtocol.temporalLimit(layers, 240, 30) != 2
+                || AvcProtocol.temporalLimit(layers, 240, 60) != 3) throw new AssertionError("temporal limit");
+        reject("non-scalable Aerial", IOException.class,
+                () -> AvcProtocol.temporalLimit(open(hevc(SPS10)).csd0, 240, 30));
+        byte[] terminal = hex("000001460180000000012605aa");
+        ByteBuffer copy = ByteBuffer.allocateDirect(terminal.length);
+        copy.put(terminal);
+        if (AvcProtocol.pictureHeader(ByteBuffer.wrap(terminal)) != 0x2605) throw new AssertionError("IDR");
+        AvcProtocol.normalizeIdr(copy);
+        copy.flip();
+        if (!copy.equals(ByteBuffer.wrap(hex("000001460180000000012601aa"))))
+            throw new AssertionError("decoder-only reference");
+        ByteBuffer sets = hevc(SPS10);
+        ByteBuffer data = ByteBuffer.allocate(512).putInt(0x49485632).putInt(322).putInt(194)
+                .putInt(320).putInt(180).put(sets.array(), 12, sets.position() - 12);
+        sample(data, 1, terminal);
+        reject("IHV2 without admission", IOException.class, () -> open(data));
+        reject("IHV1 after Aerial admission", IOException.class, () -> open(sets, true));
+        AvcProtocol stream = open(data, true);
+        stream.readSample();
+        reject("mismatched Aerial prediction", IOException.class, () -> stream.matchSample(new byte[terminal.length]));
+        if (stream.matchSample(terminal) != 1000 || stream.takeTag(1000) != 1)
+            throw new AssertionError("matched sample");
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;
@@ -323,6 +355,7 @@ public final class AvcProtocolTest {
         hevc();
         hevcReplies();
         packets();
+        aerial();
         p010();
         croppedP010();
         trailingNonVcl();

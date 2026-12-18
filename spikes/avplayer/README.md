@@ -40,7 +40,8 @@ Main 10 output needs Android 13+ and readable P010.
 macOS chooses a decoder in the client before starting a remote service.
 The first decompression session registers the requested factories in
 QuickTime Player, WebKit's GPU process, Photos and QuickLookUIService.
-The bridge leaves file recognition and demuxing to the player. A player can reject
+WallpaperAerialsExtension only takes the HEVC path below. The bridge
+leaves file recognition and demuxing to the player. A player can reject
 an MP4 containing VP9 or AV1 before making any VideoToolbox call. Apps
 using a bundled decoder are unaffected.
 
@@ -50,6 +51,30 @@ dimensions and counts after closing the player. The `direct` count is
 the number of frames written into shared surfaces. A skipped preview
 replay can make this one lower than the number decoded. Measure displayed
 frames separately with the [panel tools](../../gpu/README.md).
+
+### Aerial
+
+`fwprep` normally seeds a static Sonoma Horizon wallpaper. Boot the Mac
+guest with `--hevc-decoder`, select the installed Golden Gate movie in the
+guest's screen saver picker and start its preview. Check `iDroidVideo`
+for the decoder name, output size and frame counts. For a baseline,
+repeat on a fresh boot without the flag, using the same original movie.
+
+For the system's high-rate, temporally scalable, SDR BT.709 HEVC movies,
+the wallpaper process requests a 30 Hz substream and can wait for each
+picture before submitting the next. The listener can read ahead from
+the same open movie in the system wallpaper directory. It checks the
+parameter sets and matches every requested access unit byte for byte
+before handing back a picture. A high-layer terminal IDR can still be
+needed as a reference for lower-layer RADL pictures. That reference uses
+a reserved timestamp and is never returned as a guest frame.
+
+This path decodes to video-range NV12. For a source large enough to
+cover both panel axes after a two-thirds reduction, the ARM64 display
+library scales the decoded image on its way to the guest pool. Ordinary
+video retains its original size. No alternate movie is stored. Check at
+least two complete loops, since the wallpaper player may open the next
+session before closing the first.
 
 ## Check Photos import
 
@@ -206,16 +231,23 @@ survive losing its Android codec.
   original factory in charge. A configuration or decoding failure after that
   point is returned to VideoToolbox. There is no seamless mid-stream fallback.
 * The listener accepts one same-UID client on iOS and up to two on macOS.
-  It sends one byte, `0x80` plus capability bits 0, 1, 3, 4 and 6 for AVC, HEVC,
+  It sends one byte, `0x80` plus capability bits 0–4 and 6 for AVC, HEVC, Aerial,
   VP9, AV1 and the surface protocol respectively. The kernel checks the
   requested capabilities before returning a descriptor. The legacy reply
   of `1`, an unknown version or a missing bit leaves the guest decoder in charge.
+  Only the wallpaper client sends `IHA0` after the capability byte. This
+  asks the listener to check the open movie and reserve a decoder. A
+  one-byte reply of 1 permits IHV2. Any other result leaves the guest
+  factory in charge. Ordinary clients send their header immediately,
+  without scanning open files or starting a second decoder.
   Subsequent wire integers are big-endian 32-bit words.
   The header gives magic, width, height and length-prefixed parameter sets.
   IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional
-  prefix and suffix SEI entries in hvcC are skipped. IVP9 and IAO1 carry a single
+  prefix and suffix SEI entries in hvcC are skipped. IHV2 adds the panel
+  dimensions before the HEVC parameter sets. IVP9 and IAO1 carry a single
   optional vpcC or av1C record. The decoder replies with 0 for NV12 or
-  10 for P010. Each request sends size, tag and Annex B
+  10 for P010. IHV2 also returns the highest accepted temporal ID plus
+  one and the output dimensions. Each request sends size, tag and Annex B
   bytes for AVC/HEVC or the original packet for VP9/AV1.
   Zero size drains the decoder. Each reply has zero or more
   tagged pictures and a zero terminator. Tags tie reordered output to the

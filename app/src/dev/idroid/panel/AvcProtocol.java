@@ -10,18 +10,19 @@ import java.util.HashSet;
 /** VideoToolbox link framing. All lengths and tags are big-endian u32s. */
 final class AvcProtocol {
     // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
-    static final int AVC = 1, HEVC = 2, VP9 = 8, AV1 = 16, SURFACES = 64;
+    static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
+    static final int AERIAL_REQUEST = 0x49484130; // IHA0
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
-    private static final int MAX_SAMPLE = 4 * 1024 * 1024;
+    static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);
     private static final byte[] VIDEO_UV = videoLevels(240);
-    final int width, height;
-    final boolean hevc, tenBit, surfaces, vp9, av1;
+    final int width, height, panelWidth, panelHeight;
+    final boolean hevc, tenBit, aerial, surfaces, vp9, av1;
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
     private final HashSet<Long> pending = new HashSet<>();
@@ -85,7 +86,7 @@ final class AvcProtocol {
     void toVideoRange(byte[] nv12, boolean fullRange) {
         if (!fullRange) return;
         int chroma = width * height;
-        if (tenBit) {
+        if (tenBit && !aerial) {
             P010.convert(nv12, 0, 2 * chroma, P010.Y);
             P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
             return;
@@ -94,12 +95,13 @@ final class AvcProtocol {
         for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
     }
 
-    AvcProtocol(DataInputStream in) throws IOException {
+    AvcProtocol(DataInputStream in, int magic, boolean aerialReady) throws IOException {
         this.in = in;
-        int magic = in.readInt();
         surfaces = (magic & 0x80000000) != 0;
         magic &= 0x7fffffff;
-        hevc = magic == 0x49485631;
+        aerial = magic == 0x49485632;
+        if (aerial != aerialReady) throw new IOException("Unexpected Aerial header");
+        hevc = aerial || magic == 0x49485631;
         vp9 = magic == 0x49565039; // IVP9
         av1 = magic == 0x49414f31; // IAO1 (IAV1 already denotes AVC)
         if (!hevc && !vp9 && !av1 && magic != 0x49415631) throw new IOException("Bad video header");
@@ -108,6 +110,8 @@ final class AvcProtocol {
         if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 ||
                 width > 4096 || height > 4096 || width * height > 4096 * 2304)
             throw new IOException("Bad dimensions");
+        panelWidth = aerial ? in.readInt() : 0;
+        panelHeight = aerial ? in.readInt() : 0;
         if (vp9 || av1) {
             int n = in.readInt();
             if (n < 0 || n > 65535) throw new IOException("Bad configuration length");
@@ -286,6 +290,69 @@ final class AvcProtocol {
         if (size <= 0 || buffer == null || size > buffer.remaining() || pending.size() >= MAX_PENDING)
             throw new IOException("Decoder capacity exceeded");
         buffer.put(data, 0, size);
+        return registerSample();
+    }
+
+    // Never publish a speculative picture until the guest submitted the
+    // identical access unit. A queued picture has no guest token before this.
+    long matchSample(byte[] queued) throws IOException {
+        if (!aerial || size <= 0 || queued == null || !pending.isEmpty())
+            throw new IOException("Unexpected Aerial sample");
+        if (size != queued.length)
+            throw new IOException("Aerial sample " + (submitted + 1) + ": expected " + queued.length + ", got " + size);
+        for (int i = 0; i < size; i++)
+            if (data[i] != queued[i]) throw new IOException("Aerial sample changed");
+        return registerSample();
+    }
+
+    // Return the first VCL NAL header. Non-VCL prefixes don't describe
+    // the picture. The low three bits are nuh_temporal_id_plus1.
+    static int pictureHeader(ByteBuffer sample) throws IOException {
+        for (int i = sample.position(); i + 5 <= sample.limit(); i++) {
+            if (sample.get(i) != 0 || sample.get(i + 1) != 0 || sample.get(i + 2) != 1) continue;
+            int first = sample.get(i + 3) & 255, second = sample.get(i + 4) & 255;
+            int type = first >> 1 & 63;
+            if ((first & 0x81) != 0 || (second & 0xf8) != 0 || (second & 7) == 0)
+                throw new IOException("Bad HEVC layer header");
+            if (type < 32) return first << 8 | second;
+        }
+        throw new IOException("No HEVC picture");
+    }
+
+    // The closing IDR in some Aerial movies carries the highest temporal
+    // id. Decoders can then discard its lower-layer RADL pictures, leaving
+    // the synchronous client waiting forever. Only adjust the decoder's
+    // input copy. Keep the original bytes for matching the guest sample.
+    static void normalizeIdr(ByteBuffer input) {
+        for (int i = 0; i + 5 <= input.position(); i++) {
+            if (input.get(i) != 0 || input.get(i + 1) != 0 || input.get(i + 2) != 1) continue;
+            int type = input.get(i + 3) >> 1 & 63;
+            if (type == 19 || type == 20) input.put(i + 4, (byte) 1);
+        }
+    }
+
+    static int temporalLimit(ByteBuffer csd, int fps, int target) throws IOException {
+        if (fps <= 0 || fps > 480 || target <= 0) throw new IOException("Bad Aerial frame rate");
+        int layers = 0;
+        for (int i = csd.position(); i + 6 <= csd.limit(); i++) {
+            if (csd.get(i) == 0 && csd.get(i + 1) == 0 && csd.get(i + 2) == 1
+                    && (csd.get(i + 3) & 0x7e) == 66) { // SPS
+                layers = 1 + ((csd.get(i + 5) >> 1) & 7);
+                break;
+            }
+        }
+        if (layers < 1 || layers > 7) throw new IOException("Bad Aerial layer count");
+        // The high-rate Aerial MOV uses a dyadic hierarchy. Keep whole
+        // temporal layers, without assigning new times to any retained frame.
+        while (fps > target && layers > 1 && (fps & 1) == 0) {
+            fps /= 2;
+            layers--;
+        }
+        if (fps > target) throw new IOException("Unsupported Aerial temporal hierarchy");
+        return layers;
+    }
+
+    private long registerSample() {
         size = -1;
         long pts = ++submitted * 1000;
         pending.add(pts);

@@ -145,7 +145,7 @@ struct Video {
   int fd;
   unsigned codec;
   bool stopped, changingFd, primeIsCra, skipRasl, surfaces;
-  unsigned pixelFormat, rowBytes;
+  unsigned pixelFormat, rowBytes, temporalLimit;
   unsigned width, height, submitted, delivered;
   static constexpr Size kChunkRows = 32;
   uint8_t *bytes, *scratch, *prime;
@@ -274,16 +274,29 @@ struct Video {
     if (dim.width <= 0 || dim.height <= 0 || dim.width > 4096 || dim.height > 4096 ||
         dim.width * dim.height > 4096 * 2304 || ((dim.width | dim.height) & 1))
       return false;
+    unsigned oldWidth = width, oldHeight = height;
     width = dim.width;
     height = dim.height;
-    unsigned magic = codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
+    bool aerial = codec == kHevc && active.aerial;
+    unsigned magic = aerial ? 0x49485632 : codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
                      : codec == kAv1 ? 0x49414f31 : 0x49415631;
     surfaces = active.mac && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
     if (surfaces) magic |= 0x80000000u;
     if (!put(magic) || !put(width) || !put(height)) return false;
+    if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
     if (!(packet_codec(codec) ? sendRecord() : sendParameters())) return false;
     uint32_t status;
     if (!get(status) || (status != 0 && !(codec != kAvc && status == 10))) return false;
+    if (aerial) {
+      uint32_t limit, w, h;
+      if (status != 0 || !get(limit) || !limit || limit > 7 || (temporalLimit && temporalLimit != limit) ||
+          !get(w) || !get(h) || !w || !h || ((w | h) & 1) || w > width || h > height ||
+          w * height != h * width || (oldWidth && (w != oldWidth || h != oldHeight)))
+        return false;
+      temporalLimit = limit;
+      width = w;
+      height = h;
+    }
     // 重建会话时不能改变既有像素池的位深。P010 与 x420 的有效位均在高 10 位。
     unsigned next = status == 10 ? kX420 : k420v;
     if (pixelFormat && pixelFormat != next) return false;
@@ -469,7 +482,7 @@ int start(Ref obj, Ref session, Ref format) {
 enum class Picture { Other, Idr, Cra, Rasl };
 
 // Only the four-byte lengths advertised in the format description are accepted.
-bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
+bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture, unsigned& temporal) {
   bool seenVcl = false;
   for (Size pos = 0; pos < n;) {
     if (n - pos < 4) return false;
@@ -483,6 +496,7 @@ bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
       // AUD and SEI can precede the first slice. Classify the picture once.
       if (type < 32 && !seenVcl) {
         seenVcl = true;
+        temporal = bytes[pos + 5] & 7;  // nuh_temporal_id_plus1
         if (type == 19 || type == 20) picture = Picture::Idr;
         if (type == 21) picture = Picture::Cra;
         if (type == 8 || type == 9) picture = Picture::Rasl;
@@ -539,9 +553,12 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
     v.capacity = n;
   }
   Picture picture = Picture::Other;
+  unsigned temporal = 0;
   if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) ||
-      (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture)))
+      (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal)))
     return kBadData;
+  if (v.temporalLimit && temporal > v.temporalLimit)
+    return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
 
   // AVPlayer drains the initial preview before continuing the same session.
   // Re-prime the new codec without emitting the preview twice.

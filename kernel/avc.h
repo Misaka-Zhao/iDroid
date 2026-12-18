@@ -7,11 +7,12 @@
 
 namespace idroid::avc {
 // Bit 5 was the unfenced surface protocol. Reject it on mixed-version boots.
-inline constexpr unsigned kAvc = 1, kHevc = 2, kVp9 = 8, kAv1 = 16, kSurfaces = 64;
+inline constexpr unsigned kAvc = 1, kHevc = 2, kAerial = 4, kVp9 = 8, kAv1 = 16, kSurfaces = 64;
 inline constexpr unsigned kVideo = kAvc | kHevc | kVp9 | kAv1;
 // Reject the old unqualified acknowledgement (1) on a mixed-version reattach.
 constexpr bool admitted(uint8_t reply, unsigned codec) {
-  return (codec & kVideo) && (reply & ~(kVideo | kSurfaces)) == 0x80 && (reply & codec) == codec;
+  return (codec & kVideo) && (reply & ~(kVideo | kAerial | kSurfaces)) == 0x80 &&
+         (reply & codec) == codec;
 }
 inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};
@@ -20,6 +21,8 @@ inline std::atomic<bool> ios_hevc_hooked{false};
 inline constexpr char kService[] = "/usr/libexec/videocodecd";
 inline constexpr char kMacWebKitGpuSuffix[] =
     "/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+inline constexpr char kMacAerial[] =
+    "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension";
 inline constexpr char kDevice[] = "/dev/idroid-avc";
 inline constexpr char kHevcDevice[] = "/dev/idroid-hevc";
 inline constexpr char kVp9Device[] = "/dev/idroid-vp9";
@@ -45,6 +48,7 @@ inline constexpr uint32_t kVideoSurface = 0x80185601;  // _IOW('V', 1, VideoSurf
 inline unsigned mac_codecs(const char* exe) {
   if (!exe) return 0;
   std::string_view path(exe);
+  if (path == kMacAerial) return kHevc;
   // VideoToolbox selects a factory in the client before it creates a
   // remote decoder. Keep the hook out of unrelated system processes.
   if (path.ends_with(kMacWebKitGpuSuffix) ||
@@ -69,6 +73,8 @@ struct Target {
   uintptr_t hevc_factory;      // iOS built-in hvc1 factory (0 on macOS: bundle fallback)
   uintptr_t create_session;    // macOS VTDecompressionSessionCreateWithOptions (0 on iOS)
   unsigned mac_codecs = 0;
+  bool aerial = false;
+  unsigned panel_width = 0, panel_height = 0;
 };
 
 // iPhone14,7 24B156 and MacBookAir10,1 26B131. VTRegisterVideoDecoderWithInfo,

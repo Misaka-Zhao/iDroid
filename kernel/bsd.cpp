@@ -29,6 +29,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -114,7 +115,23 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  return path::strip_root(host, out);
+  if (path::strip_root(host, out)) return true;
+  // A host device the guest opened through /dev (ptmx, a PTY slave, tty,
+  // null, ...): its guest name is the same, except a slave is ttysNNN.
+  if (strncmp(host, "/dev/pts/", 9) == 0 && host[9]) {
+    unsigned ptn = 0;
+    for (const char* p = host + 9; *p; ++p) {
+      if (*p < '0' || *p > '9') return false;
+      ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+    }
+    snprintf(out, path::kMax, "/dev/ttys%03u", ptn);
+    return true;
+  }
+  if (strncmp(host, "/dev/", 5) == 0 || !strcmp(host, "/dev")) {
+    strcpy(out, host);
+    return true;
+  }
+  return false;
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -276,6 +293,16 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
     if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, decoder)) {
       close(fd);
       return Sys::fail(d::EBUSY_);
+    }
+    // Only the wallpaper factory asks the listener to inspect its open movie
+    // and reserve a decoder. Decline here while the guest can still fall back.
+    if (decoder & avc::kAerial) {
+      constexpr char request[] = "IHA0";
+      uint8_t ready;
+      if (send(fd, request, 4, MSG_NOSIGNAL) != 4 || recv(fd, &ready, 1, 0) != 1 || ready != 1) {
+        close(fd);
+        return Sys::fail(d::EBUSY_);
+      }
     }
   }
   if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
@@ -472,7 +499,11 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
       !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
       !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
-      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full")) {
+      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full") ||
+      // PTY master/slave: opening is what allocates or attaches the pair,
+      // so it must not go through the O_PATH pin + /proc/self/fd reopen.
+      !strcmp(name, "/dev/ptmx") || !strncmp(name, "/dev/pts/", 9) ||
+      !strncmp(name, "/dev/ttys", 9)) {
     bool may_block_fifo = false;
     if (__builtin_expect(threads::t_constrained_worker, 0) &&
         !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) &&
@@ -851,6 +882,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     // A reattached listener must understand the entire negotiated protocol.
     unsigned required = codec;
+    if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
     if (avc::active.mac) required |= avc::kSurfaces;
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }
@@ -1206,10 +1238,13 @@ int fcntl_flags_from_linux(int l) {
   return r;
 }
 
+void dev_synth_duplicated(int from, int to);
+
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
+    dev_synth_duplicated(from, to);
   }
   return host(to);
 }
@@ -1544,6 +1579,178 @@ Sys do_ioctl_termios(int fd, uint32_t req, uint64_t arg) {
   return tcsetattr(fd, act, &lt) == 0 ? Sys::ok() : Sys::fail(d::err(errno));
 }
 
+// The guest's /dev has no PTY slave nodes, but ttyname(3) finds a terminal
+// by scanning /dev for its device number, and shells glob /dev/tty*. After
+// the real entries, list the host's live PTY slaves as ttysNNN.
+//
+// Synthetic progress is tracked per descriptor, not in the host directory
+// offset: Linux directory cookies are opaque (an indexed ext4 directory can
+// hand out hash cookies above 2^60, including an EOF cookie of
+// 0x7fffffffffffffff), and some filesystems reject a seek to a synthetic
+// offset, which would leave the descriptor at real EOF and repeat the
+// synthetic block forever. The host descriptor simply stays at its EOF
+// cookie while synthetic entries are served; a guest seek to a synthetic
+// cookie (d_seekoff of a synthetic record) is intercepted in B_lseek and
+// only moves this state. The association between a description and the
+// synthetic cookies issued for it survives rewinds until close, so a saved
+// synthetic position can be restored; a seek to anything that was not
+// issued as synthetic is a real cookie and goes to the host, leaving the
+// synthetic phase only once that seek succeeds. Dup aliases share one
+// group, established at dup time even before enumeration begins.
+constexpr off_t kDevSynthBase = off_t{1} << 60;
+constexpr off_t kDevSynthDone = kDevSynthBase + 1000000;
+
+struct DevSynthState {
+  int fd = -1;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  off_t host_eof = 0;  // host cookie at real EOF; -1 until EOF is reached
+  size_t index = 0;    // next synthetic entry to serve
+  bool done = false;
+  uint64_t group = 0;  // dup aliases of one description share a group
+  bool active = false; // currently in the synthetic phase
+  // Synthetic cookies actually issued for this description: indices up to
+  // issued_max (basep and record d_seekoff values), plus the done cookie
+  // once issued_done. Anything else is an opaque host cookie.
+  size_t issued_max = 0;
+  bool issued_any = false;
+  bool issued_done = false;
+};
+uint64_t g_dev_synth_next_group = 1;
+Lock g_dev_synth_lock;
+std::vector<DevSynthState> g_dev_synth;
+
+DevSynthState* dev_synth_find(int fd) {
+  for (auto& st : g_dev_synth)
+    if (st.fd == fd) return &st;
+  return nullptr;
+}
+
+void dev_synth_drop(int fd) {
+  Hold hold(g_dev_synth_lock);
+  std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
+}
+
+// The cursor belongs to the open file description, so a dup alias shares
+// it: copy the state to the new descriptor (replacing any stale state the
+// target number carried), and keep aliases in step by validating against
+// the shared host offset on every read.
+void dev_synth_sync_group(const DevSynthState& src) {
+  for (auto& other : g_dev_synth)
+    if (other.fd != src.fd && other.group == src.group) {
+      other.host_eof = src.host_eof;
+      other.index = src.index;
+      other.done = src.done;
+      other.active = src.active;
+      other.issued_max = src.issued_max;
+      other.issued_any = src.issued_any;
+      other.issued_done = src.issued_done;
+    }
+}
+
+void dev_synth_duplicated(int from, int to) {
+  char dir[path::kMax];
+  const bool is_dev = fd_guest_path(from, dir) && !strcmp(dir, "/dev");
+  Hold hold(g_dev_synth_lock);
+  DevSynthState copy;
+  bool have = false;
+  if (DevSynthState* st = dev_synth_find(from)) {
+    copy = *st;
+    copy.fd = to;
+    have = true;
+  } else if (is_dev) {
+    // Establish the shared association now, before enumeration begins,
+    // so an alias duplicated early cannot replay the synthetic block.
+    struct stat fst;
+    if (fstat(from, &fst) == 0) {
+      DevSynthState assoc;
+      assoc.fd = from;
+      assoc.dev = fst.st_dev;
+      assoc.ino = fst.st_ino;
+      assoc.host_eof = -1;
+      assoc.group = g_dev_synth_next_group++;
+      g_dev_synth.push_back(assoc);
+      copy = assoc;
+      copy.fd = to;
+      have = true;
+    }
+  }
+  std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
+  if (have) g_dev_synth.push_back(copy);
+}
+
+// Serves synthetic entries starting at *index, advancing it past the ones
+// written. Returns bytes written, 0 at synthetic EOF, or -1 with *err set
+// when the first pending record cannot fit (matching the real helper: the
+// caller must not move the position or write basep then).
+int64_t dev_synth_entries(uint8_t* out, size_t cap, size_t* index, int* err) {
+  std::vector<unsigned> ptns;
+  if (DIR* d = opendir("/dev/pts")) {
+    while (dirent* e = readdir(d)) {
+      unsigned ptn = 0;
+      bool digits = e->d_name[0] != 0;
+      for (const char* p = e->d_name; *p; ++p) {
+        if (*p < '0' || *p > '9') { digits = false; break; }
+        ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+      }
+      if (digits) ptns.push_back(ptn);
+    }
+    closedir(d);
+  }
+  // Listing /dev/pts may be denied to the app; this process's own slave
+  // descriptors are the ones ttyname(3) is looking for anyway.
+  if (DIR* d = opendir("/proc/self/fd")) {
+    while (dirent* e = readdir(d)) {
+      char link[64], target[64];
+      snprintf(link, sizeof link, "/proc/self/fd/%s", e->d_name);
+      ssize_t n = readlink(link, target, sizeof target - 1);
+      if (n <= 0) continue;
+      target[n] = 0;
+      if (strncmp(target, "/dev/pts/", 9) != 0 || !target[9]) continue;
+      unsigned ptn = 0;
+      bool digits = true;
+      for (const char* p = target + 9; *p; ++p) {
+        if (*p < '0' || *p > '9') { digits = false; break; }
+        ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+      }
+      if (digits) ptns.push_back(ptn);
+    }
+    closedir(d);
+  }
+  std::sort(ptns.begin(), ptns.end());
+  ptns.erase(std::unique(ptns.begin(), ptns.end()), ptns.end());
+  size_t used = 0;
+  size_t i = *index;
+  for (; i < ptns.size(); ++i) {
+    char name[32];
+    int namlen = snprintf(name, sizeof name, "ttys%03u", ptns[i]);
+    size_t rec = (21 + static_cast<size_t>(namlen) + 1 + 7) & ~size_t{7};
+    if (used + rec > cap) break;
+    char host[32];
+    snprintf(host, sizeof host, "/dev/pts/%u", ptns[i]);
+    struct stat st;
+    uint64_t ino = stat(host, &st) == 0 ? static_cast<uint64_t>(st.st_ino) : 0;
+    uint8_t* r = out + used;
+    uint64_t seek = static_cast<uint64_t>(kDevSynthBase + static_cast<off_t>(i) + 1);
+    uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
+    memcpy(r, &ino, 8);
+    memcpy(r + 8, &seek, 8);
+    memcpy(r + 16, &reclen, 2);
+    memcpy(r + 18, &nl, 2);
+    r[20] = 2;  // DT_CHR
+    memcpy(r + 21, name, static_cast<size_t>(namlen) + 1);
+    if (rec > 21 + static_cast<size_t>(namlen) + 1)
+      memset(r + 21 + namlen + 1, 0, rec - (21 + static_cast<size_t>(namlen) + 1));
+    used += rec;
+  }
+  if (used == 0 && i < ptns.size()) {
+    *err = d::EINVAL_;
+    return -1;
+  }
+  *index = i;
+  return static_cast<int64_t>(used);
+}
+
 // TIOCGETD and TIOCSETD: Darwin's TTYDISC (0) is Linux's N_TTY, the only line
 // discipline a host pty has. stty asks for it before changing terminal modes.
 Sys do_ioctl_ldisc(int fd, uint32_t req, uint64_t arg) {
@@ -1561,18 +1768,95 @@ Sys do_ioctl_ldisc(int fd, uint32_t req, uint64_t arg) {
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
+  const int fd = static_cast<int>(a[0]);
+  char dev_dir[path::kMax];
+  const bool have_guest_path = fd_guest_path(fd, dev_dir);
+  const bool is_dev = have_guest_path && !strcmp(dev_dir, "/dev");
   int64_t base = 0;
-  int e = 0;
-  int64_t n = bsd_fd::getdirentries64(static_cast<int>(a[0]), gp<uint8_t>(a[1]), a[2],
-                                     a[3] ? &base : nullptr, &e);
-  if (n < 0) return Sys::fail(e);
+  int64_t n;
+  if (is_dev) {
+    Hold hold(g_dev_synth_lock);
+    struct stat fst;
+    const bool have_stat = fstat(fd, &fst) == 0;
+    DevSynthState* st = dev_synth_find(fd);
+    if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
+      std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
+      st = nullptr;
+    }
+    if (st && st->active && st->host_eof >= 0 &&
+        lseek(fd, 0, SEEK_CUR) != st->host_eof) {
+      // The shared host offset moved under us (an alias seeked in the
+      // real phase): suspend synthetic enumeration, keep the association.
+      st->active = false;
+      dev_synth_sync_group(*st);
+    }
+    if (st && st->active) {
+      // Synthetic phase: the host descriptor stays at its EOF cookie.
+      base = st->done ? kDevSynthDone
+                      : kDevSynthBase + static_cast<off_t>(st->index);
+      if (st->done) {
+        n = 0;
+      } else {
+        int e = 0;
+        n = dev_synth_entries(gp<uint8_t>(a[1]), static_cast<size_t>(a[2]),
+                              &st->index, &e);
+        if (n < 0) return Sys::fail(e);
+        if (n == 0) {
+          st->done = true;
+          st->issued_done = true;
+        }
+        st->issued_any = true;
+        if (st->index > st->issued_max) st->issued_max = st->index;
+        dev_synth_sync_group(*st);
+      }
+    } else {
+      int e = 0;
+      n = bsd_fd::getdirentries64(fd, gp<uint8_t>(a[1]), a[2],
+                                  a[3] ? &base : nullptr, &e);
+      if (n < 0) return Sys::fail(e);
+      if (n == 0 && have_stat) {
+        // Real EOF: serve the synthetic phase, but commit the state only
+        // after a successful read. A short buffer fails with EINVAL and
+        // must leave the reported offset (and basep) exactly as it was,
+        // like the real helper; a larger retry then re-enters here.
+        size_t index = 0;
+        int se = 0;
+        n = dev_synth_entries(gp<uint8_t>(a[1]), static_cast<size_t>(a[2]),
+                              &index, &se);
+        if (n < 0) return Sys::fail(se);
+        base = kDevSynthBase;
+        if (!st) {
+          DevSynthState fresh;
+          fresh.fd = fd;
+          fresh.dev = fst.st_dev;
+          fresh.ino = fst.st_ino;
+          fresh.group = g_dev_synth_next_group++;
+          g_dev_synth.push_back(fresh);
+          st = &g_dev_synth.back();
+        }
+        st->host_eof = lseek(fd, 0, SEEK_CUR);
+        st->index = index;
+        st->done = n == 0;
+        st->active = true;
+        st->issued_any = true;
+        if (index > st->issued_max) st->issued_max = index;
+        if (n == 0) st->issued_done = true;
+        dev_synth_sync_group(*st);
+      }
+    }
+  } else {
+    int e = 0;
+    n = bsd_fd::getdirentries64(fd, gp<uint8_t>(a[1]), a[2], a[3] ? &base : nullptr, &e);
+    if (n < 0) return Sys::fail(e);
+  }
   if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
   // What the read returned names files: their inodes are worth keeping, so that a call
   // that comes back with one (openbyid_np) can find the file again. The folder is the one the
   // descriptor names, and only a descriptor that names one of the guest's has such a name:
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
-  if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
+  if (have_guest_path) strcpy(dir, dev_dir);
+  if (n > 0 && have_guest_path) {
     uint8_t* block = gp<uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     char g[path::kMax];
@@ -2059,7 +2343,13 @@ void end_open_exec() {
   Hold hold(g_open_lock);
   g_execing = false;
 }
-void open_before_fork() { g_open_lock.lock(); }
+void open_before_fork() {
+  g_open_lock.lock();
+  // Also freeze the synthetic /dev cursor table: the child must not
+  // inherit g_dev_synth_lock locked by a thread that exists only in the
+  // parent (every close takes it), nor a vector mid-mutation.
+  g_dev_synth_lock.lock();
+}
 void open_after_fork(bool child) {
   if (child) {
     for (int fd : g_pending_opens) close(fd);
@@ -2067,6 +2357,7 @@ void open_after_fork(bool child) {
     g_opening = 0;
     g_execing = false;
   }
+  g_dev_synth_lock.unlock();
   g_open_lock.unlock();
 }
 
@@ -2514,6 +2805,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
+        dev_synth_drop(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       Sys r = host(close_guest_slot(fd));
@@ -2525,7 +2817,59 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int whence = static_cast<int>(a[2]);
       if (whence == 3) whence = SEEK_HOLE;
       else if (whence == 4) whence = SEEK_DATA;
-      return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), whence));
+      const int fd = static_cast<int>(a[0]);
+      const off_t off = static_cast<off_t>(a[1]);
+      char dev_dir[path::kMax];
+      if (fd_guest_path(fd, dev_dir) && !strcmp(dev_dir, "/dev")) {
+        Hold hold(g_dev_synth_lock);
+        DevSynthState* st = dev_synth_find(fd);
+        if (st && (whence == SEEK_SET || whence == SEEK_CUR)) {
+          // Only cookies actually issued as synthetic for this
+          // description are ours. A large real cookie (ext4 hash
+          // cookies can exceed the whole synthetic range) passes
+          // through to the host below, even mid-enumeration.
+          const off_t virtual_pos =
+              st->done ? kDevSynthDone
+                       : kDevSynthBase + static_cast<off_t>(st->index);
+          const off_t target = whence == SEEK_SET ? off : virtual_pos + off;
+          const bool issued_synth =
+              (target == kDevSynthDone && st->issued_done) ||
+              (st->issued_any && target >= kDevSynthBase &&
+               target - kDevSynthBase <= static_cast<off_t>(st->issued_max));
+          if (issued_synth && (whence == SEEK_SET || st->active)) {
+            // A rewind moved the shared host descriptor back into the real entries.
+            // Restore its EOF cookie before making the synthetic cursor active again.
+            if (!st->active && st->host_eof >= 0 && lseek(fd, st->host_eof, SEEK_SET) < 0)
+              return Sys::fail(d::err(errno));
+            if (target == kDevSynthDone) {
+              st->done = true;
+            } else {
+              st->done = false;
+              st->index = static_cast<size_t>(target - kDevSynthBase);
+            }
+            st->active = true;
+            dev_synth_sync_group(*st);
+            return Sys::ok(static_cast<uint64_t>(target));
+          }
+          if (whence == SEEK_CUR && off == 0 && st->active)
+            return Sys::ok(static_cast<uint64_t>(virtual_pos));
+          // Real seek: leave the synthetic phase only if the host
+          // accepts it, preserving the cursor on failure. The
+          // association (and issued cookies) survives for restore.
+          const off_t host_off = whence == SEEK_CUR && st->active
+                                     ? st->host_eof + off
+                                     : off;
+          const int host_whence = whence == SEEK_CUR && st->active
+                                      ? SEEK_SET
+                                      : whence;
+          off_t result = lseek(fd, host_off, host_whence);
+          if (result < 0) return Sys::fail(d::err(errno));
+          st->active = false;
+          dev_synth_sync_group(*st);
+          return Sys::ok(static_cast<uint64_t>(result));
+        }
+      }
+      return host(lseek(fd, off, whence));
     }
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
@@ -2738,12 +3082,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         int unlock = 0;
         return host(ioctl(fd, 0x40045431u, &unlock));
       }
-      if (req == 0x40807453u) {  // TIOCPTYGNAME -> Linux TIOCGPTN -> "/dev/pts/N"
+      if (req == 0x40807453u) {  // TIOCPTYGNAME: the slave's name, "/dev/ttysNNN"
+        if (!a[2]) return Sys::fail(d::EFAULT_);
         unsigned int ptn = 0;
-        if (ioctl(fd, 0x80045430u, &ptn) != 0) return Sys::fail(d::err(errno));
+        if (ioctl(fd, 0x80045430u, &ptn) != 0) {  // Linux TIOCGPTN: master only
+          const int ioctl_err = errno;
+          // Only ENOTTY means "open, but not a master" and is worth the
+          // slave recovery below. Anything else (EBADF for a closed
+          // descriptor, ...) is the caller's real error; do not mask it.
+          if (ioctl_err != ENOTTY) return Sys::fail(d::err(ioctl_err));
+          // On the slave (ttyname(3) on stdin), Linux answers ENOTTY; the
+          // number is the minor of its device (pts major is 136).
+          struct stat st;
+          if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+          if (!S_ISCHR(st.st_mode) || ((st.st_rdev >> 8) & 0xfff) != 136)
+            return Sys::fail(d::ENOTTY_);
+          ptn = static_cast<unsigned int>((st.st_rdev & 0xff) |
+                                          ((st.st_rdev >> 12) & 0xfff00));
+        }
         char pty[128] = {};
-        snprintf(pty, sizeof pty, "/dev/pts/%u", ptn);
-        if (a[2]) memcpy(gp<void>(a[2]), pty, sizeof pty);
+        snprintf(pty, sizeof pty, "/dev/ttys%03u", ptn);
+        memcpy(gp<void>(a[2]), pty, sizeof pty);
         return Sys::ok();
       }
       if (req == 0x20007461u)  // TIOCSCTTY -> Linux TIOCSCTTY
