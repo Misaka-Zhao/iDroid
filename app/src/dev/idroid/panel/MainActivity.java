@@ -1199,12 +1199,14 @@ public final class MainActivity extends Activity {
                     WifiLink.stop();
                 });
                 if (owner.get() == null) return;
-                String why = Kernel.why(app);
+                boolean phantom = Kernel.awaitPhantomKill(boot, 1500);
+                String why = phantom ? null : Kernel.why(app);
                 Kernel.report(boot, () -> {  // the boot or the activity may have changed during the read
                     MainActivity a = owner.get();
                     if (a != null) a.panel.showFailure(
-                            Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                            why != null ? why : app.getString(R.string.status_failed_detail));
+                            Device.current(app).words(a.getString(R.string.status_failed)).toString(),
+                            phantom ? a.getString(R.string.status_failed_phantom)
+                                    : why != null ? why : a.getString(R.string.status_failed_detail));
                 });
                 return;
             }

@@ -3200,6 +3200,8 @@ public final class SettingsActivity extends Activity {
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
         s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
                 .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
+        if (Build.VERSION.SDK_INT >= 31)
+            s.append("- Child process limit: ").append(Setup.phantomSummary(c)).append('\n');
         return s.toString();
     }
 
