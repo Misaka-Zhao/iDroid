@@ -261,9 +261,13 @@ final class Setup {
             prefs(c).edit().remove(PHANTOM_ADB).apply();
     }
 
-    /** Short English summary of the child-process limit state for device.txt in exported logs. */
+    /** Short English summary of the child-process limit state for device.txt and exit logs. */
     static String phantomSummary(Context c) {
-        switch (phantom(c)) {
+        return phantomSummary(phantom(c));
+    }
+
+    static String phantomSummary(Phantom p) {
+        switch (p) {
             case NONE: return "not needed";
             case OFF: return "lifted (monitor off)";
             case ADB: return "ADB confirmed (monitor on)";

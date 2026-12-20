@@ -26,11 +26,13 @@ final class ExitSummary {
 
     /**
      * Whether an unexpected launchd exit looks like Android's Phantom Process Killer:
-     * Android 12+ (API 31+), launchd died by SIGKILL (137) without its own crash/exit line
-     * in ikernel.log, and surviving child processes sit right at or below the 32-process cap.
+     * Android 12+ (API 31+) with the phantom-process monitor still enabled (not known-OFF),
+     * launchd died by SIGKILL (137) without its own crash/exit line in ikernel.log, and
+     * surviving child processes sit right at or below the 32-process cap.
      */
-    static boolean likelyPhantomKill(int sdkInt, int exitCode, String why, int survivingChildren) {
-        if (sdkInt < 31 || exitCode != SIGKILL_STATUS) return false;
+    static boolean likelyPhantomKill(int sdkInt, boolean monitorEnabled, int exitCode, String why,
+            int survivingChildren) {
+        if (sdkInt < 31 || !monitorEnabled || exitCode != SIGKILL_STATUS) return false;
         if (why != null && !why.startsWith("last log: ")) return false;
         return survivingChildren >= PHANTOM_SURVIVOR_FLOOR && survivingChildren <= PHANTOM_LIMIT;
     }

@@ -77,6 +77,21 @@ final class Kernel {
         return boot(c, false);
     }
 
+    /**
+     * Whether no guest is running and the setup guide must run before starting one again
+     * (for example, after phantom-process recovery cleared a stale ADB confirmation).
+     * Preserves reconnects to an already-running guest and returns false while shutting down.
+     */
+    static synchronized boolean needsSetup(Context c) {
+        if (shuttingDown) return false;
+        if (process != null && process.isAlive()) return false;
+        if (!Setup.needed(c)) return false;
+        if (process == null && hasFirmware(c) && panelAnswers(c)) return false;
+        synchronized (bootLock) { ++generation; }
+        shutdown();
+        return true;
+    }
+
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
@@ -738,23 +753,36 @@ final class Kernel {
         }
     }
 
+    private static boolean stillOwnsBoot(Process p, int boot) {
+        synchronized (Kernel.class) {
+            synchronized (bootLock) {
+                return process == p && boot == generation;
+            }
+        }
+    }
+
     private static boolean inspectUnexpectedExit(Context c, Process p, int boot, int status) {
         if (Build.VERSION.SDK_INT >= 31 && status == ExitSummary.SIGKILL_STATUS) {
             // PhantomProcessList trims excess child processes one by one; let the pass finish
             // before counting survivors so a fast wake-up does not read the pre-trim total.
             android.os.SystemClock.sleep(PHANTOM_SETTLE_MS);
-            synchronized (Kernel.class) {
-                if (process != p) return false;
-            }
-            synchronized (bootLock) {
-                if (boot != generation) return false;
-            }
+            if (!stillOwnsBoot(p, boot)) return false;
             int surviving = countOwnProcesses();
             String why = why(c);
-            boolean phantom = ExitSummary.likelyPhantomKill(Build.VERSION.SDK_INT, status, why, surviving);
-            Log.w(TAG, "ikernel ended unexpectedly: status=" + status + ", surviving=" + surviving
-                    + (phantom ? " (likely Android phantom process limit)" : ""));
-            if (phantom) Setup.clearPhantomAdb(c);
+            Setup.Phantom limit = Setup.phantom(c);
+            boolean monitorEnabled = limit == Setup.Phantom.ON || limit == Setup.Phantom.ADB;
+            boolean phantom = ExitSummary.likelyPhantomKill(
+                    Build.VERSION.SDK_INT, monitorEnabled, status, why, surviving);
+            synchronized (Kernel.class) {
+                synchronized (bootLock) {
+                    if (process != p || boot != generation) return false;
+                    if (phantom) Setup.clearPhantomAdb(c);
+                }
+            }
+            Log.w(TAG, "ikernel ended unexpectedly: status=" + status
+                    + ", surviving=" + surviving
+                    + ", phantom=" + Setup.phantomSummary(limit)
+                    + (phantom ? " (suspected Android phantom process limit)" : ""));
             return phantom;
         }
         Log.w(TAG, "ikernel ended unexpectedly: status=" + status);
