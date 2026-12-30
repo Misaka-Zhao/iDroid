@@ -1,0 +1,739 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zzkkkz <aaaccc2001@outlook.com>
+Date: Tue, 29 Dec 2026 20:56:08 +0800
+Subject: [PATCH] Runtime: support non-coherent HOST_CACHED Shared DMA_BUF pool
+
+When no hardware-coherent `HOST_VISIBLE | HOST_COHERENT` `DMA_BUF` passes
+the zero-flush GPU coherence probe (for example on non-IO-coherent SoCs
+where exported `DMA_BUF` memory is backed by CPU Write-Back cached
+`/dev/dma_heap/system`), allow aarch64 Android devices (whose ARMv8-A /
+ARMv9-A data caches are architecturally PIPT) with active `Coherence` to
+fall back to a `HOST_VISIBLE | HOST_CACHED` memory type verified
+end-to-end on the GPU across a non-zero 64 KiB sub-offset `mmap` with
+explicit `vkFlushMappedMemoryRanges` and
+`vkInvalidateMappedMemoryRanges`.
+
+Track whether an exported `DMA_BUF` pool allocation is hardware-coherent
+(`exported_dmabuf_coherent`) so `Range::of_block` skips cache maintenance
+for hardware-coherent `DMA_BUF` blocks while flushing/invalidating
+Write-Back cached non-coherent `DMA_BUF` blocks (preserving existing
+`DeclaredSharedHeapCoherence` maintenance on non-coherent Shared heaps),
+and expose `Block::is_non_coherent_shared()` for escaped BDA
+declarations.
+
+Upstream-Status: Pending
+Signed-off-by: zzkkkz <aaaccc2001@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/block.rs     |  16 +
+ crates/metal2vulkan-runtime/src/coherence.rs |  21 +-
+ crates/metal2vulkan-runtime/src/device.rs    |  15 +-
+ crates/metal2vulkan-runtime/src/export.rs    | 298 ++++++++++++++-----
+ crates/metal2vulkan-runtime/src/memory.rs    |  18 ++
+ 5 files changed, 289 insertions(+), 79 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index 425b981e895744afec269691629ec929ce37e24e..7b988e73df7ca959e7f2ca09890b63471177b033 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -96,6 +96,22 @@ impl Block {
+         })
+     }
+ 
++    /// Whether this block is a pooled `MemoryClass::Shared` block whose underlying memory is
++    /// maintained by `Coherence` rather than hardware-coherent (such as an exported Write-Back
++    /// cached `DMA_BUF` Shared pool block on non-IO-coherent aarch64 Android): consumers that
++    /// expose its GPU address
++    /// without binding it must declare the block on commits that may reach it through an unbound
++    /// address, just like [`Self::is_non_coherent_import`].
++    pub fn is_non_coherent_shared(&self) -> bool {
++        self.held().is_ok_and(|(core, block)| {
++            core.coherence.is_some()
++                && block.memory.own.is_none()
++                && block.memory.class == crate::MemoryClass::Shared
++                && block.memory.mapping.is_some()
++                && !block.memory.is_coherent_exported_dmabuf()
++        })
++    }
++
+     /// For a `MemoryClass::Shared` pool block on an Android device where
+     /// [`Device::exports_shared_dmabuf`](crate::Device::exports_shared_dmabuf) is true: the
+     /// underlying allocation's exported `dma-buf` fd and this block's byte offset within it.
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index a9ac8056bda524290f64ad6b75b0b33d08c66212..fa0ece01c5fa68b1056bf5cbbc9988eb0b60b07a 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -86,9 +86,12 @@ impl Ord for Range {
+     }
+ }
+ 
+-fn block_needs_coherence(own: Option<crate::memory::Own>, exported_dmabuf: bool) -> bool {
++fn block_needs_coherence(
++    own: Option<crate::memory::Own>,
++    coherent_exported_dmabuf: bool,
++) -> bool {
+     match own {
+-        None => !exported_dmabuf,
++        None => !coherent_exported_dmabuf,
+         Some(crate::memory::Own::Import {
+             vk_mapped: true, ..
+         }) => true,
+@@ -122,13 +125,15 @@ impl Range {
+         })
+     }
+ 
+-    /// Of a block's memory, the `len` bytes at `offset` in the block: where the block is Shared
+-    /// memory of the non-exported pool or a non-coherent host-pointer import mapped for coherence,
+-    /// which the runtime maps whole; `None` for a Private block, a coherent exported DMA-BUF pool
+-    /// block (`shared_dmabuf_memory_type` is always `HOST_COHERENT`), a coherent import, an export,
+-    /// or no bytes.
++    /// Of a block's memory, the `len` bytes at `offset` in the block: where the block is
++    /// non-coherent Shared memory of the pool (including Write-Back cached exported DMA-BUF blocks
++    /// verified with explicit `Coherence`) or a non-coherent host-pointer import mapped for
++    /// coherence, which
++    /// the runtime maps whole; `None` for a Private block, a hardware-coherent exported DMA-BUF
++    /// pool block, a coherent import, an export, or no bytes.
+     pub(crate) fn of_block(memory: &Memory, offset: u64, len: u64, atom: u64) -> Option<Range> {
+-        let needs_coherence = block_needs_coherence(memory.own, memory.is_exported_dmabuf());
++        let needs_coherence =
++            block_needs_coherence(memory.own, memory.is_coherent_exported_dmabuf());
+         if memory.class != MemoryClass::Shared || !needs_coherence || memory.mapping.is_none() {
+             return None;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b36ae353355f96c0e20f38b0d00f340973e45ab4..1633000d2c036d948595d9ead47c2f8e453fd4c3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1018,6 +1018,7 @@ impl Device {
+                 first_queue,
+                 &capabilities,
+                 &counters,
++                atom,
+                 (window, buffers, planes, inputs, fetch_elements),
+             )
+         };
+@@ -1432,8 +1433,9 @@ impl Device {
+         self.shared.core.render_area_granularity
+     }
+ 
+-    /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF` fd
+-    /// (available on Android drivers that pass the startup export + `mmap` coherence probe).
++    /// Whether `MemoryClass::Shared` pool allocations can export a CPU-mappable `DMA_BUF` fd
++    /// (either hardware-coherent or Write-Back cached with explicit runtime cache maintenance,
++    /// as verified by the startup export + `mmap` GPU probe).
+     pub fn exports_shared_dmabuf(&self) -> bool {
+         self.shared.core.exports.shared_dmabuf()
+     }
+@@ -2473,11 +2475,19 @@ unsafe fn objects(
+     queue: vk::Queue,
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
++    atom: u64,
+     (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, u32, u32),
+ ) -> Result<(floor::MemoryTypes, Exports, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+         unsafe { floor::memory_types(device, capabilities) }.map_err(Error::BelowFloor)?;
++    // ARMv8-A/v9-A data caches are architecturally PIPT (ARM DDI 0487, D4.4), so PoC cache
++    // maintenance covers all virtual aliases of a physical page (including cross-process dma-buf
++    // mmaps). Gate non-coherent HOST_CACHED DMA_BUF fallback on aarch64 Android + active
++    // Coherence + the bidirectional flushed/invalidated GPU transfer probe, without a driver
++    // allowlist.
++    let allow_non_coherent = cfg!(all(target_os = "android", target_arch = "aarch64"))
++        && crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom).is_some();
+     // SAFETY: `physical` is `instance`'s, of Vulkan 1.3, `device` was made from it, and `queue`
+     // is exclusively held throughout initialization.
+     let exports = unsafe {
+@@ -2489,6 +2499,7 @@ unsafe fn objects(
+             capabilities.queue_family,
+             &capabilities.extensions,
+             memory_types.shared,
++            allow_non_coherent,
+         )
+     }?;
+     // SAFETY: the device is live.
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..c549ac91ee150ae2b893725694d6330a68732e52 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -101,12 +101,16 @@ pub struct Export {
+ pub(crate) struct Exports {
+     /// Whether the device exports each handle, by its place in [`ExportHandle::ALL`].
+     offered: [bool; 3],
+-    /// When Android `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable
+-    /// `DMA_BUF` fd (verified by a startup probe), holds the Vulkan memory type index (from the
+-    /// external buffer's `memoryTypeBits`, `HOST_VISIBLE | HOST_COHERENT`, preferring
+-    /// `HOST_CACHED` and `DEVICE_LOCAL`) so `gpu-host` / `ikernel` can map Shared pool blocks
+-    /// directly into guest processes without CPU copy-in / merge-back.
++    /// When Android `MemoryClass::Shared` pool allocations can export a CPU-mappable `DMA_BUF` fd
++    /// (verified by a startup sub-offset `mmap` + GPU transfer probe), holds the Vulkan memory
++    /// type index (`HOST_VISIBLE | HOST_COHERENT` when hardware-coherent, or `HOST_VISIBLE |
++    /// HOST_CACHED` maintained by `Coherence` on aarch64 Android PIPT caches) so
++    /// `gpu-host` / `ikernel` can map Shared pool blocks directly into guest processes without CPU
++    /// copy-in / merge-back.
+     shared_dmabuf_memory_type: Option<u32>,
++    /// True when [`Self::shared_dmabuf_memory_type`] passed the zero-flush GPU <-> `mmap(dmabuf)`
++    /// coherence probe; false when it requires explicit `Coherence` flush/invalidate maintenance.
++    shared_dmabuf_coherent: bool,
+     /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
+     /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
+     /// keep the original non-exported Shared allocation behavior).
+@@ -144,6 +148,7 @@ impl Exports {
+         queue_family: u32,
+         extensions: &[&CStr],
+         shared_memory_type: u32,
++        allow_non_coherent: bool,
+     ) -> Result<Exports, Error> {
+         let enabled = |name: &CStr| extensions.contains(&name);
+         let dmabuf_features = |handle: ExportHandle| {
+@@ -176,7 +181,7 @@ impl Exports {
+         let fd = enabled(ash::khr::external_memory_fd::NAME)
+             .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
+         #[cfg(target_os = "android")]
+-        let shared_dmabuf_memory_type = {
++        let (shared_dmabuf_memory_type, shared_dmabuf_coherent) = {
+             let feats = if offered[1] {
+                 dmabuf_features(ExportHandle::DmaBuf)
+             } else {
+@@ -184,11 +189,12 @@ impl Exports {
+             };
+             let non_dedicated = feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                 && !feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+-            // Probe even when `shared_memory_type` is cached/non-coherent (e.g. Mali/PanVK with
+-            // COHERENCY_NONE): `probe_shared_dmabuf` explicitly requires a HOST_VISIBLE |
+-            // HOST_COHERENT memory type and verifies bidirectional CPU mmap <-> vkMapMemory AND
+-            // hardware GPU <-> mmap coherence without explicit cache maintenance.
+-            if non_dedicated {
++            // Probe hardware-coherent `HOST_VISIBLE | HOST_COHERENT` first; if none passes (e.g.
++            // non-IO-coherent SoCs where `DMA_BUF` exports come from CPU Write-Back cached
++            // `/dev/dma_heap/system`), fall back when `allow_non_coherent` holds (aarch64 Android
++            // with active `Coherence`) to `HOST_VISIBLE | HOST_CACHED` verified with explicit PoC
++            // flush/invalidate.
++            let probed = if non_dedicated {
+                 if let Some(fds) = fd.as_ref() {
+                     // SAFETY: live instance/physical/device; `queue` is exclusively owned at startup.
+                     let mem_props =
+@@ -201,6 +207,7 @@ impl Exports {
+                             fds,
+                             &mem_props,
+                             shared_memory_type,
++                            allow_non_coherent,
+                         )?
+                     }
+                 } else {
+@@ -208,16 +215,21 @@ impl Exports {
+                 }
+             } else {
+                 None
++            };
++            match probed {
++                Some((mt, coherent)) => (Some(mt), coherent),
++                None => (None, false),
+             }
+         };
+         #[cfg(not(target_os = "android"))]
+-        let shared_dmabuf_memory_type: Option<u32> = {
+-            let _ = (queue, queue_family, shared_memory_type);
+-            None
++        let (shared_dmabuf_memory_type, shared_dmabuf_coherent): (Option<u32>, bool) = {
++            let _ = (queue, queue_family, shared_memory_type, allow_non_coherent);
++            (None, false)
+         };
+         Ok(Exports {
+             offered,
+             shared_dmabuf_memory_type,
++            shared_dmabuf_coherent,
+             shared_dmabuf_enabled: AtomicBool::new(false),
+             foreign: enabled(ash::ext::queue_family_foreign::NAME),
+             modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
+@@ -261,13 +273,76 @@ impl Exports {
+             .then_some(self.shared_dmabuf_memory_type)
+             .flatten()
+     }
++
++    /// Whether [`Self::shared_dmabuf_memory_type`] is hardware-coherent without explicit
++    /// `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges` maintenance.
++    pub(crate) fn shared_dmabuf_coherent(&self) -> bool {
++        self.shared_dmabuf_coherent
++    }
+ }
+ 
+-/// Startup probe on Android selecting a `HOST_VISIBLE | HOST_COHERENT` memory type allowed by a
+-/// `DMA_BUF`-external buffer's `memoryTypeBits` (preferring `shared_memory_type`, then
+-/// `HOST_CACHED`, then `DEVICE_LOCAL`) and verifying that a 64 KiB allocation exports a `dma-buf`
+-/// fd whose `mmap()` is coherent with both `vkMapMemory` and GPU transfers without explicit cache
+-/// flushes or invalidations (rejecting cached-heap fallbacks on non-IO-coherent SoCs).
++/// Candidate `(coherent_type, non_coherent_cached_type)` indices for Android's Shared `DMA_BUF`
++/// pool from an external buffer's `memoryTypeBits`:
++/// - `coherent_type`: `HOST_VISIBLE | HOST_COHERENT` (`shared_memory_type` first, then
++///   `HOST_CACHED | DEVICE_LOCAL`, `HOST_CACHED`, `DEVICE_LOCAL`, `empty()`), tested with zero
++///   explicit cache maintenance;
++/// - `non_coherent_cached_type`: when `allow_non_coherent` is true (aarch64 Android PIPT caches
++///   with active `Coherence`), `HOST_VISIBLE | HOST_CACHED` (`shared_memory_type`
++///   first, then `DEVICE_LOCAL`, then `empty()`), tested as a fallback with explicit
++///   `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`.
++#[cfg(any(target_os = "android", test))]
++pub(crate) fn candidate_shared_dmabuf_types(
++    mem_props: &vk::PhysicalDeviceMemoryProperties,
++    req_bits: u32,
++    shared_memory_type: u32,
++    allow_non_coherent: bool,
++) -> (Option<u32>, Option<u32>) {
++    let count = mem_props.memory_type_count.min(32);
++    let has = |idx: u32, want: vk::MemoryPropertyFlags| -> bool {
++        idx < count
++            && (req_bits & (1u32 << idx)) != 0
++            && mem_props.memory_types[idx as usize]
++                .property_flags
++                .contains(want)
++    };
++    let pick = |base: vk::MemoryPropertyFlags, extra: vk::MemoryPropertyFlags| -> Option<u32> {
++        let want = base | extra;
++        for i in 0..count {
++            if has(i, want) {
++                return Some(i);
++            }
++        }
++        None
++    };
++    let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
++    let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
++    let cached = vk::MemoryPropertyFlags::HOST_CACHED;
++    let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++
++    let coherent = if has(shared_memory_type, hv | hc) {
++        Some(shared_memory_type)
++    } else {
++        pick(hv | hc, cached | dl)
++            .or_else(|| pick(hv | hc, cached))
++            .or_else(|| pick(hv | hc, dl))
++            .or_else(|| pick(hv | hc, vk::MemoryPropertyFlags::empty()))
++    };
++    let non_coherent_cached = if !allow_non_coherent {
++        None
++    } else if has(shared_memory_type, hv | cached) {
++        Some(shared_memory_type)
++    } else {
++        pick(hv | cached, dl).or_else(|| pick(hv | cached, vk::MemoryPropertyFlags::empty()))
++    };
++    (coherent, non_coherent_cached)
++}
++
++/// Startup probe on Android selecting a mappable `DMA_BUF` memory type for the Shared pool:
++/// tries a hardware-coherent `HOST_VISIBLE | HOST_COHERENT` candidate with zero cache flushes
++/// first, then (when `allow_non_coherent` holds) falls back to a Write-Back
++/// cached `HOST_VISIBLE | HOST_CACHED` candidate verified end-to-end on the GPU with explicit
++/// `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges`. Both tiers verify a non-zero
++/// 64 KiB sub-offset `mmap()` inside a 128 KiB exported `dma-buf`.
+ #[cfg(target_os = "android")]
+ unsafe fn probe_shared_dmabuf(
+     device: &ash::Device,
+@@ -276,62 +351,81 @@ unsafe fn probe_shared_dmabuf(
+     fds: &ash::khr::external_memory_fd::Device,
+     mem_props: &vk::PhysicalDeviceMemoryProperties,
+     shared_memory_type: u32,
+-) -> Result<Option<u32>, Error> {
+-    const PROBE_LEN: u64 = 64 << 10;
++    allow_non_coherent: bool,
++) -> Result<Option<(u32, bool)>, Error> {
++    const PROBE_OFFSET: u64 = 64 << 10;
++    const PROBE_MAP_LEN: u64 = 64 << 10;
++    const PROBE_ALLOC_LEN: u64 = PROBE_OFFSET + PROBE_MAP_LEN;
+     let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+     let buf_info = vk::BufferCreateInfo::default()
+         .push_next(&mut ext_buf)
+-        .size(PROBE_LEN)
++        .size(PROBE_ALLOC_LEN)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+-    let Ok(buffer) = (unsafe { device.create_buffer(&buf_info, None) }) else {
++    let Ok(query_buf) = (unsafe { device.create_buffer(&buf_info, None) }) else {
+         return Ok(None);
+     };
+-    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+-    let required = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+-    let pick = |extra: vk::MemoryPropertyFlags| -> Option<u32> {
+-        let want = required | extra;
+-        let count = mem_props.memory_type_count.min(32);
+-        for i in 0..count {
+-            if (req.memory_type_bits & (1u32 << i)) != 0
+-                && mem_props.memory_types[i as usize]
+-                    .property_flags
+-                    .contains(want)
+-            {
+-                return Some(i);
+-            }
++    let req = unsafe { device.get_buffer_memory_requirements(query_buf) };
++    unsafe { device.destroy_buffer(query_buf, None) };
++
++    let (coherent_mt, cached_mt) = candidate_shared_dmabuf_types(
++        mem_props,
++        req.memory_type_bits,
++        shared_memory_type,
++        allow_non_coherent,
++    );
++    if let Some(mt) = coherent_mt {
++        if unsafe {
++            probe_one_dmabuf_type(device, queue, queue_family, fds, req.size, mt, false)?
++        } {
++            return Ok(Some((mt, true)));
+         }
+-        None
+-    };
+-    let candidate = if shared_memory_type < mem_props.memory_type_count.min(32)
+-        && (req.memory_type_bits & (1u32 << shared_memory_type)) != 0
+-        && mem_props.memory_types[shared_memory_type as usize]
+-            .property_flags
+-            .contains(required)
+-    {
+-        Some(shared_memory_type)
+-    } else {
+-        pick(vk::MemoryPropertyFlags::HOST_CACHED | vk::MemoryPropertyFlags::DEVICE_LOCAL)
+-            .or_else(|| pick(vk::MemoryPropertyFlags::HOST_CACHED))
+-            .or_else(|| pick(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+-            .or_else(|| pick(vk::MemoryPropertyFlags::empty()))
+-    };
+-    let Some(mt) = candidate else {
+-        unsafe { device.destroy_buffer(buffer, None) };
+-        return Ok(None);
++    }
++    if let Some(mt) = cached_mt {
++        if unsafe {
++            probe_one_dmabuf_type(device, queue, queue_family, fds, req.size, mt, true)?
++        } {
++            return Ok(Some((mt, false)));
++        }
++    }
++    Ok(None)
++}
++
++#[cfg(target_os = "android")]
++unsafe fn probe_one_dmabuf_type(
++    device: &ash::Device,
++    queue: vk::Queue,
++    queue_family: u32,
++    fds: &ash::khr::external_memory_fd::Device,
++    min_req_size: u64,
++    mt: u32,
++    explicit_coherence: bool,
++) -> Result<bool, Error> {
++    const PROBE_OFFSET: u64 = 64 << 10;
++    const PROBE_MAP_LEN: u64 = 64 << 10;
++    const PROBE_ALLOC_LEN: u64 = PROBE_OFFSET + PROBE_MAP_LEN;
++    let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
++        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let buf_info = vk::BufferCreateInfo::default()
++        .push_next(&mut ext_buf)
++        .size(PROBE_ALLOC_LEN)
++        .usage(floor::BUFFER_USAGE)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    let Ok(buffer) = (unsafe { device.create_buffer(&buf_info, None) }) else {
++        return Ok(false);
+     };
+     let mut export_info = vk::ExportMemoryAllocateInfo::default()
+         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+     let mut flags = memory::payload_flags();
+     let alloc_info = vk::MemoryAllocateInfo::default()
+-        .allocation_size(req.size.max(PROBE_LEN))
++        .allocation_size(min_req_size.max(PROBE_ALLOC_LEN))
+         .memory_type_index(mt)
+         .push_next(&mut export_info)
+         .push_next(&mut flags);
+     let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
+         unsafe { device.destroy_buffer(buffer, None) };
+-        return Ok(None);
++        return Ok(false);
+     };
+     let mut ok = false;
+     let mut completed = true;
+@@ -347,17 +441,18 @@ unsafe fn probe_shared_dmabuf(
+                 let mapped = unsafe {
+                     libc::mmap(
+                         std::ptr::null_mut(),
+-                        PROBE_LEN as usize,
++                        PROBE_MAP_LEN as usize,
+                         libc::PROT_READ | libc::PROT_WRITE,
+                         libc::MAP_SHARED,
+                         fd,
+-                        0,
++                        PROBE_OFFSET as libc::off_t,
+                     )
+                 };
+                 if mapped != libc::MAP_FAILED {
+                     use std::sync::atomic::{AtomicU32, Ordering};
+                     unsafe {
+-                        let vp = AtomicU32::from_ptr(vptr.cast::<u32>());
++                        let sub_vptr = vptr.cast::<u8>().add(PROBE_OFFSET as usize).cast::<u32>();
++                        let vp = AtomicU32::from_ptr(sub_vptr);
+                         let mp = AtomicU32::from_ptr(mapped.cast::<u32>());
+                         vp.store(0x5a5a_a5a5, Ordering::SeqCst);
+                         let saw1 = mp.load(Ordering::SeqCst);
+@@ -365,12 +460,16 @@ unsafe fn probe_shared_dmabuf(
+                         let saw2 = vp.load(Ordering::SeqCst);
+                         let cpu_ok = saw1 == 0x5a5a_a5a5 && saw2 == 0xa5a5_5a5a;
+                         if cpu_ok {
++                            let flush_range = explicit_coherence
++                                .then_some((memory, PROBE_OFFSET, PROBE_MAP_LEN));
+                             match probe_dmabuf_gpu_coherence(
+                                 device,
+                                 queue,
+                                 queue_family,
+                                 buffer,
++                                PROBE_OFFSET,
+                                 mapped.cast::<u8>(),
++                                flush_range,
+                             ) {
+                                 ProbeSync::Done(coherent) => ok = coherent,
+                                 ProbeSync::Failed { error, idle } => {
+@@ -379,7 +478,7 @@ unsafe fn probe_shared_dmabuf(
+                                 }
+                             }
+                         }
+-                        libc::munmap(mapped, PROBE_LEN as usize);
++                        libc::munmap(mapped, PROBE_MAP_LEN as usize);
+                     }
+                 }
+                 unsafe { libc::close(fd) };
+@@ -396,7 +495,7 @@ unsafe fn probe_shared_dmabuf(
+     if let Some(error) = sync_error {
+         return Err(error);
+     }
+-    Ok(ok.then_some(mt))
++    Ok(ok)
+ }
+ 
+ #[cfg(target_os = "android")]
+@@ -408,16 +507,19 @@ enum ProbeSync {
+     Failed { error: Error, idle: bool },
+ }
+ 
+-/// Verifies bidirectional CPU `mmap` <-> GPU coherence on `buffer` with zero explicit cache
+-/// maintenance (`vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`), catching drivers
+-/// whose exported `dma-buf` fell back to a CPU-cached heap on a non-IO-coherent SoC.
++/// Verifies bidirectional CPU `mmap` (at `base_offset` in `buffer`) <-> GPU coherence: with zero
++/// cache maintenance when `non_coherent_range` is `None`, or with explicit
++/// `vkFlushMappedMemoryRanges` before submission and `vkInvalidateMappedMemoryRanges` after
++/// completion when `non_coherent_range` is `Some((memory, offset, size))`.
+ #[cfg(target_os = "android")]
+ unsafe fn probe_dmabuf_gpu_coherence(
+     device: &ash::Device,
+     queue: vk::Queue,
+     queue_family: u32,
+     buffer: vk::Buffer,
++    base_offset: u64,
+     mapped: *mut u8,
++    non_coherent_range: Option<(vk::DeviceMemory, u64, u64)>,
+ ) -> ProbeSync {
+     use std::sync::atomic::{AtomicU32, Ordering};
+     const SRC_OFF: usize = 0;
+@@ -427,7 +529,7 @@ unsafe fn probe_dmabuf_gpu_coherence(
+     const G2C_PATTERN: u32 = 0x2468_ace0;
+     const STALE_SENTINEL: u32 = 0xdead_beef;
+ 
+-    // SAFETY: `mapped` is a 64 KiB read/write mapping of `buffer`.
++    // SAFETY: `mapped` is a 64 KiB read/write mapping of `buffer` starting at `base_offset`.
+     unsafe {
+         for word in 0..16 {
+             let off = word * 4;
+@@ -441,6 +543,15 @@ unsafe fn probe_dmabuf_gpu_coherence(
+             let _ = g2c.load(Ordering::SeqCst);
+         }
+     }
++    if let Some((memory, offset, size)) = non_coherent_range {
++        let range = [vk::MappedMemoryRange::default()
++            .memory(memory)
++            .offset(offset)
++            .size(size)];
++        if unsafe { device.flush_mapped_memory_ranges(&range) }.is_err() {
++            return ProbeSync::Done(false);
++        }
++    }
+ 
+     let pool_info = vk::CommandPoolCreateInfo::default()
+         .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+@@ -461,13 +572,13 @@ unsafe fn probe_dmabuf_gpu_coherence(
+     let begin = vk::CommandBufferBeginInfo::default()
+         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+     let copy = [vk::BufferCopy::default()
+-        .src_offset(SRC_OFF as u64)
+-        .dst_offset(C2G_OFF as u64)
++        .src_offset(base_offset + SRC_OFF as u64)
++        .dst_offset(base_offset + C2G_OFF as u64)
+         .size(64)];
+     let recorded = unsafe {
+         device.begin_command_buffer(cb, &begin).and_then(|()| {
+             device.cmd_copy_buffer(cb, buffer, buffer, &copy);
+-            device.cmd_fill_buffer(cb, buffer, G2C_OFF as u64, 64, G2C_PATTERN);
++            device.cmd_fill_buffer(cb, buffer, base_offset + G2C_OFF as u64, 64, G2C_PATTERN);
+             let barrier = [vk::MemoryBarrier2::default()
+                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+@@ -501,8 +612,20 @@ unsafe fn probe_dmabuf_gpu_coherence(
+ 
+     match unsafe { device.queue_wait_idle(queue) } {
+         Ok(()) => {
+-            let mut gpu_ok = true;
++            let invalidate_ok = if let Some((memory, offset, size)) = non_coherent_range {
++                let range = [vk::MappedMemoryRange::default()
++                    .memory(memory)
++                    .offset(offset)
++                    .size(size)];
++                unsafe { device.invalidate_mapped_memory_ranges(&range) }.is_ok()
++            } else {
++                true
++            };
++            let mut gpu_ok = invalidate_ok;
+             for word in 0..16 {
++                if !gpu_ok {
++                    break;
++                }
+                 let off = word * 4;
+                 // SAFETY: GPU completed the copy, fill and TRANSFER->HOST barrier before queue_wait_idle returned.
+                 let saw_c2g = unsafe {
+@@ -798,3 +921,40 @@ impl Exports {
+         Ok(unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) })
+     }
+ }
++
++#[cfg(test)]
++mod shared_dmabuf_candidate_tests {
++    use super::candidate_shared_dmabuf_types;
++    use ash::vk;
++
++    fn make_props(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
++        let mut props = vk::PhysicalDeviceMemoryProperties::default();
++        props.memory_type_count = flags.len() as u32;
++        for (i, &f) in flags.iter().enumerate() {
++            props.memory_types[i].property_flags = f;
++        }
++        props
++    }
++
++    #[test]
++    fn exposes_coherent_and_mali_cached_fallback_tiers() {
++        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
++        let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
++        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
++        let props = make_props(&[dl | hv | hc, dl | hv | cached]);
++
++        assert_eq!(
++            candidate_shared_dmabuf_types(&props, 0b11, 1, true),
++            (Some(0), Some(1))
++        );
++        assert_eq!(
++            candidate_shared_dmabuf_types(&props, 0b10, 1, true),
++            (None, Some(1))
++        );
++        assert_eq!(
++            candidate_shared_dmabuf_types(&props, 0b10, 1, false),
++            (None, None)
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index b52e0803d7281602b81f6d8ae3fc73820917935c..3d3115baa8e9f41fe36cd1beda1157eb391fc1d2 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -829,6 +829,8 @@ pub(crate) struct Memory {
+     /// True when the underlying pooled allocation was created with
+     /// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT` export info.
+     exported_dmabuf: bool,
++    /// True when an exported `DMA_BUF` pooled allocation passed the zero-flush GPU coherence probe.
++    exported_dmabuf_coherent: bool,
+     /// A Private block in another memory type than the Private one, which was out of memory.
+     spilled: bool,
+     /// A texture block's: how far images of each kind ever reached into its allocation, which it
+@@ -906,6 +908,12 @@ impl Memory {
+         self.exported_dmabuf
+     }
+ 
++    /// Whether this pooled block's allocation is an exported `DMA_BUF` verified to be
++    /// hardware-coherent without explicit `Coherence` cache maintenance.
++    pub(crate) fn is_coherent_exported_dmabuf(&self) -> bool {
++        self.exported_dmabuf && self.exported_dmabuf_coherent
++    }
++
+     /// The `VkBuffer` that commands reach the block's byte `offset` through, and that byte's offset
+     /// in it: the allocation's buffer, which spans the allocation, at the block's base plus
+     /// `offset`.
+@@ -948,6 +956,7 @@ impl Memory {
+             device_local: core.device_local & (1 << index) != 0,
+             memory_type: index,
+             exported_dmabuf: false,
++            exported_dmabuf_coherent: false,
+             spilled: false,
+             sides: Sides::new(len),
+             own: Some(own),
+@@ -1382,6 +1391,7 @@ struct Allocation {
+     device_local: bool,
+     memory_type: u32,
+     exported_dmabuf: bool,
++    exported_dmabuf_coherent: bool,
+     spilled: bool,
+     /// The host charge its making took ([`allocate_spilling`]), which its free gives back.
+     charged: u64,
+@@ -2186,6 +2196,7 @@ struct Carve {
+     device_local: bool,
+     memory_type: u32,
+     exported_dmabuf: bool,
++    exported_dmabuf_coherent: bool,
+     spilled: bool,
+     sides: Sides,
+ }
+@@ -2208,6 +2219,7 @@ impl Carve {
+             device_local: self.device_local,
+             memory_type: self.memory_type,
+             exported_dmabuf: self.exported_dmabuf,
++            exported_dmabuf_coherent: self.exported_dmabuf_coherent,
+             spilled: self.spilled,
+             sides: self.sides,
+             own: None,
+@@ -3205,6 +3217,7 @@ impl Pool {
+                 dmabuf: None,
+                 memory_type: 0,
+                 exported_dmabuf: false,
++                exported_dmabuf_coherent: false,
+                 device_local: !spilled,
+                 spilled,
+                 charged: 0,
+@@ -4109,6 +4122,7 @@ impl Allocation {
+             device_local: self.device_local,
+             memory_type: self.memory_type,
+             exported_dmabuf: self.exported_dmabuf,
++            exported_dmabuf_coherent: self.exported_dmabuf_coherent,
+             spilled: self.spilled,
+             sides: self.sides,
+         }
+@@ -5376,6 +5390,7 @@ fn make_allocation(
+         dmabuf: None,
+         memory_type: index,
+         exported_dmabuf: export_dmabuf,
++        exported_dmabuf_coherent: export_dmabuf && core.exports.shared_dmabuf_coherent(),
+         device_local: !took.spilled && core.device_local & (1 << index) != 0,
+         spilled: took.spilled,
+         charged: took.charged,
+@@ -6331,6 +6346,7 @@ mod dmabuf_fit_tests {
+             device_local: true,
+             memory_type: 4,
+             exported_dmabuf,
++            exported_dmabuf_coherent: exported_dmabuf,
+             spilled: false,
+             charged: 0,
+             sides: Sides::new(ALLOCATION_LEN),
+@@ -6408,6 +6424,7 @@ mod dmabuf_fit_tests {
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
++                exported_dmabuf_coherent: false,
+                 spilled: false,
+                 charged: 0,
+                 sides: Sides::new(PRIVATE_ALLOCATION_LEN),
+@@ -6583,6 +6600,7 @@ mod dmabuf_fit_tests {
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
++                exported_dmabuf_coherent: false,
+                 spilled: false,
+                 charged: 0,
+                 sides: Sides::new(len),

@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zzkkkz <aaaccc2001@outlook.com>
+Date: Tue, 29 Dec 2026 20:56:08 +0800
+Subject: [PATCH] rt_platform: track non-coherent Shared pool BDA for Coherence
+
+Register known non-coherent `MemoryClass::Shared` pool blocks (such as
+Write-Back cached `DMA_BUF` Shared pool blocks maintained by `Coherence`)
+in `KnownBlocks::know` so buffers and heaps placed in them declare the
+block to `metal2vulkan-runtime` whenever their GPU address escapes and a
+commit reaches unbound memory.
+
+Upstream-Status: Pending
+Signed-off-by: zzkkkz <aaaccc2001@outlook.com>
+---
+ .../src/rt_platform/buffer.rs                 |  6 +++-
+ .../src/rt_platform/copied.rs                 | 28 +++++++++++++++++++
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..18b3e06791b97e1cf321aa3188ab4936bbe16e54 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1153,7 +1153,11 @@ impl KnownBlocks {
+     pub fn know(&self, block: rt::Block) -> Option<u64> {
+         let at = block.gpu_address?;
+         let copy = super::copied::of(block.id);
+-        let import = super::copied::import_of(block.id);
++        let import = super::copied::import_of(block.id).or_else(|| {
++            block
++                .is_non_coherent_shared()
++                .then(|| super::copied::note_known_non_coherent(&block))
++        });
+         let id = block.id;
+         let replaced = self.known.lock().insert(at, block);
+         let old_id = replaced.as_ref().map(|old| old.id);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 3e34b0de59e39f1292c2907306ed9ebd9b084819..7a29aa684088f851dbce6350d2355b626b6ba4dc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -514,6 +514,34 @@ pub(super) fn note_import(block: &rt::Block) {
+     drop(replaced);
+ }
+ 
++/// Registers a known non-coherent `MemoryClass::Shared` pool `block` (such as an exported
++/// Write-Back cached `DMA_BUF` Shared pool block on ARM Mali) so buffers and heaps placed in it
++/// declare the block to `rt` when their GPU address escapes and a commit reaches unbound memory.
++/// The returned `Arc<EscapedImport>` is held by `KnownBlocks::imports` until `KnownBlocks::forget`.
++pub(super) fn note_known_non_coherent(block: &rt::Block) -> Arc<EscapedImport> {
++    let id = block.id;
++    let mut imports = IMPORTS.lock();
++    if let Some(existing) = imports.get(&id).and_then(|e| e.import.upgrade()) {
++        return existing;
++    }
++    let import = Arc::new(EscapedImport {
++        block: block.clone(),
++    });
++    let replaced = imports.insert(
++        id,
++        ImportEntry {
++            import: Arc::downgrade(&import),
++            fresh: None,
++        },
++    );
++    if replaced.is_none() {
++        LIVE_IMPORTS.fetch_add(1, Ordering::Release);
++    }
++    drop(imports);
++    drop(replaced);
++    import
++}
++
+ /// The live non-coherent host-pointer import for `id`, if any.
+ pub(super) fn import_of(id: rt::BlockId) -> Option<Arc<EscapedImport>> {
+     if LIVE_IMPORTS.load(Ordering::Acquire) == 0 {
